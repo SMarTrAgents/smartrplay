@@ -218,6 +218,46 @@ def thread_sicher_entsorgen(thread, ablage, wartezeit_ms=3000, name=""):
     """
     fadenpark.entsorge_faden(thread, wartezeit_ms=wartezeit_ms, name=name)
 
+
+# ----------------------------------------------------------------------
+# Abspielweg
+# ----------------------------------------------------------------------
+
+def _hauptfenster_mit_videoflaeche(widget):
+    """Sucht ueber die Fensterkette das Hauptfenster mit spiele_in_videoflaeche.
+
+    Der Detaildialog ist ein eigenes Fenster; sein window() ist er selbst.
+    Deshalb wird ueber das Elternobjekt weiter nach oben gegangen.
+    """
+    w = widget
+    while w is not None:
+        fenster = w.window()
+        if hasattr(fenster, "spiele_in_videoflaeche"):
+            return fenster
+        w = fenster.parentWidget()
+    return None
+
+
+def film_abspielen_ueber(widget, api, player, stream):
+    """Film abspielen: in der Videoflaeche des Hauptfensters, sonst Rueckfall.
+
+    Nur ueber spiele_in_videoflaeche werden Spulleiste, Ton- und
+    Untertitelspuren und die Vollbildleiste freigeschaltet. Der direkte
+    player.play ohne Fensterkennung bleibt nur fuer den eigenstaendigen
+    Betrieb des Browsers ohne Hauptfenster.
+    """
+    stream_id = (stream or {}).get("stream_id")
+    if not stream_id:
+        return False
+    container_ext = stream.get("container_extension") or "mp4"
+    url = api.get_stream_url(stream_id, "vod", container_ext)
+    titel = stream.get("name", "") or "Film"
+    haupt = _hauptfenster_mit_videoflaeche(widget)
+    if haupt is not None:
+        return bool(haupt.spiele_in_videoflaeche(url, titel))
+    return bool(player.play(url))
+
+
 class VodLoaderThread(QThread):
     """Laedt VOD Streams im Hintergrund."""
 
@@ -625,13 +665,22 @@ class VodInfoDialog(QDialog):
         self.desc_text.setText(f"Fehler: {err}")
 
     def _on_play(self):
-        """Film abspielen mit ffplay ueber PlayerBackend."""
-        stream_id = self.stream_data.get("stream_id")
-        container_ext = self.stream_data.get("container_extension", "mp4")
-        if not stream_id:
-            return
-        url = self.api.get_stream_url(stream_id, "vod", container_ext)
-        self.player.play(url)
+        """Film abspielen ueber den gemeinsamen Weg des Film-Browsers.
+
+        Frueher rief dieser Knopf player.play(url) OHNE Fensterkennung: der
+        Film lief in einem eigenen VLC-Fenster, und Untertitel, Tonspuren und
+        Spulleiste der App blieben gesperrt. Der Film-Browser leitet jetzt in
+        die Videoflaeche des Hauptfensters weiter (wie Kanaele und Folgen).
+        """
+        browser = self.parent()
+        if browser is not None and hasattr(browser, "film_abspielen"):
+            erfolg = browser.film_abspielen(self.stream_data)
+        else:
+            erfolg = film_abspielen_ueber(self, self.api, self.player, self.stream_data)
+        if erfolg and self.isModal():
+            # Der Film laeuft in der App: Detailfenster schliessen, damit das
+            # Bild nicht verdeckt ist.
+            self.accept()
 
     def _on_trailer(self):
         """Trailer im Browser oeffnen (xdg-open YouTube)."""
@@ -965,6 +1014,31 @@ class VodBrowser(QDialog):
             return False
         self._letzte_aktivierung = jetzt
         return True
+
+    def film_abspielen(self, stream):
+        """Gemeinsamer Abspielweg fuer Filme (Detaildialog und globale Suche)."""
+        return film_abspielen_ueber(self, self.api, self.player, stream)
+
+    def film_aus_suche_zeigen(self, stream):
+        """Einen Film aus der globalen Suche hier anzeigen und abspielen.
+
+        Der Film wird wie ein Suchtreffer als einziger Eintrag gezeigt (der
+        Inhalt der gewaehlten Kategorie wird beiseitegelegt und kehrt beim
+        Leeren des Suchfelds zurueck), ausgewaehlt und dann ueber
+        film_abspielen gestartet, also ueber denselben Weg wie der
+        Abspielen-Knopf im Detaildialog. Kein Abruf des Gesamtbestands.
+        """
+        if not stream or not stream.get("stream_id"):
+            return False
+        if getattr(self, "_kategorie_streams", None) is None:
+            self._kategorie_streams = list(self.current_streams or [])
+        self.movie_list.clear()
+        self._item_widgets.clear()
+        self._on_streams_loaded([stream])
+        if self.movie_list.count() > 0:
+            self.movie_list.setCurrentRow(0)
+        self.status_label.setText(f"Aus der Suche: {stream.get('name', '')}")
+        return self.film_abspielen(stream)
 
     def _on_movie_double_click(self, item):
         """Film-Details in VodInfoDialog anzeigen (Doppelklick oder Eingabetaste)."""

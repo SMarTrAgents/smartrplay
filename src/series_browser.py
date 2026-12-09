@@ -644,6 +644,41 @@ class SeriesBrowser(QDialog):
         count = len(series_list)
         self.status_label.setText("{0} Series gefunden.".format(count))
         self._populate_series_list(series_list)
+        # Kam eine Serie aus der globalen Suche, bleibt sie ausgewaehlt,
+        # auch wenn die Gesamtliste erst danach eintrifft.
+        self._ziel_serie_markieren()
+
+    def serie_aus_suche_oeffnen(self, serie):
+        """Eine Serie aus der globalen Suche hier oeffnen.
+
+        Die Serie wird als einziger Eintrag gezeigt, ausgewaehlt und ueber
+        _on_series_clicked geoeffnet, also ueber denselben Weg wie ein Klick
+        in der Liste: Staffeln und Folgen erscheinen, und eine Folge spielt
+        per Doppelklick in der Videoflaeche mit allen Bedienelementen.
+        """
+        series_id = str((serie or {}).get("series_id") or "")
+        if not series_id:
+            return False
+        self._ziel_serie_id = series_id
+        self._populate_series_list([serie])
+        item = self.series_list.item(0)
+        if item is None:
+            return False
+        self.series_list.setCurrentItem(item)
+        self._on_series_clicked(item)
+        return True
+
+    def _ziel_serie_markieren(self):
+        """Serie aus der Suche in der (neu gefuellten) Liste wieder auswaehlen."""
+        ziel = getattr(self, "_ziel_serie_id", None)
+        if not ziel:
+            return
+        for i in range(self.series_list.count()):
+            item = self.series_list.item(i)
+            if item.data(Qt.UserRole) == ziel:
+                self.series_list.setCurrentItem(item)
+                self.series_list.scrollToItem(item)
+                return
 
     def _populate_series_list(self, series_list):
         """Series-Liste fuellen und Cover-Loader starten (single queued thread)."""

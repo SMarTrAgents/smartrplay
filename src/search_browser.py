@@ -275,6 +275,9 @@ class SearchWorker(QThread):
 class SearchBrowser(QDialog):
     """Globaler Such-Dialog fuer SMarTrPlay."""
 
+    # Ergebnis soll im passenden Reiter geoeffnet werden (dict des Treffers)
+    open_requested = pyqtSignal(dict)
+
     def __init__(self, provider_type="xtream", api=None, config=None,
                  provider_id=None, player=None, parent=None):
         super().__init__(parent)
@@ -366,8 +369,8 @@ class SearchBrowser(QDialog):
         # Info Label
         self.info_label = QLabel(
             "Doppelklick auf Ergebnis zum Abspielen. "
-            "Live TV = direkter Playback, VOD = direkter Playback, "
-            "Serien = oeffnet Serien-Browser."
+            "Live TV, Filme und Serien oeffnen sich im jeweiligen Reiter "
+            "und laufen dort mit allen Bedienelementen."
         )
         self.info_label.setStyleSheet(
             f"font-size: 12px; color: {TEXT_SECONDARY}; padding: 4px;"
@@ -552,76 +555,39 @@ class SearchBrowser(QDialog):
         return True
 
     def _play_item(self, item):
-        """Spielt ausgewaehltes Ergebnis ab (Doppelklick, Eingabetaste oder Knopf)."""
+        """Oeffnet das ausgewaehlte Ergebnis (Doppelklick, Eingabetaste oder Knopf).
+
+        Die Suche spielt NICHT selbst ab. Frueher rief sie player.play direkt
+        auf; dann fehlten Untertitel, Tonspuren, Spulleiste und Vollbildleiste,
+        weil diese nur im normalen Abspielweg des Hauptfensters freigeschaltet
+        werden. Jetzt meldet sie das Ergebnis ueber open_requested, und das
+        Hauptfenster oeffnet den passenden Reiter (Live TV, Filme, Serien) und
+        spielt dort ueber dessen eigenen Weg.
+        """
         if not self._aktion_freigeben():
             return
         r = item.data(Qt.UserRole)
         if not r:
             return
+        eintrag = dict(r)
 
-        rtype = r.get("type", "live")
-
-        if rtype == "live":
-            if r.get("url"):
-                url = r["url"]
-            elif self.api and r.get("stream_id"):
-                url = self.api.get_stream_url(r["stream_id"], "live")
+        # Live-Kanal: Adresse hier aufloesen, die Suche kennt den Zugang
+        if eintrag.get("type", "live") == "live" and not eintrag.get("url"):
+            if self.api and eintrag.get("stream_id"):
+                eintrag["url"] = self.api.get_stream_url(eintrag["stream_id"], "live")
             else:
                 QMessageBox.warning(self, "Playback", "Keine URL fuer diesen Kanal.")
                 return
-            self._start_playback(url)
 
-        elif rtype == "vod":
-            if self.api and r.get("stream_id"):
-                ext = r.get("container_ext", "mp4")
-                url = self.api.get_stream_url(r["stream_id"], "vod", ext)
-                self._start_playback(url)
-            elif r.get("url"):
-                self._start_playback(r["url"])
-            else:
-                QMessageBox.warning(self, "Playback", "Keine URL fuer diesen Film.")
-
-        elif rtype == "series":
-            # Serie: Dialog schliessen, Parent muss Series Browser oeffnen
-            QMessageBox.information(
-                self, "Serie",
-                f"Serie: {r['name']}\n\n"
-                "Bitte oeffne den Serien-Browser ueber Ansicht > Serien durchsuchen "
-                "um Episoden auszuwaehlen."
-            )
-
-    def _start_playback(self, url):
-        if not url:
-            QMessageBox.warning(self, "Playback", "Keine Stream-URL gefunden.")
-            return
-
-        if self.player:
-            try:
-                container = self.findChild(QWidget, "video_container")
-                wid = 0
-                if container:
-                    wid = int(container.winId())
-                else:
-                    # Rueckfall: Der Objektname "video_container" wird
-                    # nirgends vergeben, deshalb schlaegt findChild immer
-                    # fehl und beim Abspielen aus der Suche erschien kein
-                    # Bild. Wir suchen das Attribut am Elternfenster (nur
-                    # lesend) und nutzen dessen Fensterkennung.
-                    elternfenster = self.window()
-                    video_container = getattr(
-                        elternfenster, "video_container", None
-                    )
-                    if video_container is not None:
-                        try:
-                            wid = int(video_container.winId())
-                        except (AttributeError, TypeError, RuntimeError):
-                            wid = 0
-                self.player.play(url, wid)
-                self.status_bar_msg(f"Playback: {url[:60]}...")
-            except Exception as e:
-                QMessageBox.warning(self, "Playback", f"Fehler: {e}")
+        if self.receivers(self.open_requested) > 0:
+            self.open_requested.emit(eintrag)
         else:
-            QMessageBox.information(self, "Playback", f"URL: {url}")
+            # Eigenstaendig ohne Hauptfenster: es gibt keinen Abspielweg
+            QMessageBox.information(
+                self, "Suche",
+                f"{eintrag.get('name', '')}\n\n"
+                "Abspielen ist nur im Hauptfenster moeglich."
+            )
 
     def status_bar_msg(self, msg):
         parent = self.parent()

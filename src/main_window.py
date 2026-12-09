@@ -1496,6 +1496,9 @@ class MainWindow(QMainWindow):
                     parent=self._search_container
                 )
             self._search_widget.setWindowFlags(Qt.Widget)
+            # Die Suche spielt nicht selbst: Treffer öffnen den passenden
+            # Reiter und laufen dort über dessen normalen Abspielweg.
+            self._search_widget.open_requested.connect(self._suchtreffer_oeffnen)
             # Browser in die Bildlauffläche legen (siehe Filme-Reiter)
             self._search_scroll.setWidget(self._search_widget)
             self._search_scroll.setVisible(True)
@@ -2151,30 +2154,10 @@ class MainWindow(QMainWindow):
             self._open_series_browser_for_series(name, url)
             return
 
-        self.now_playing_label.setText(f"Spielt: {name}")
-        self.status_bar.showMessage(f"Spiele {name}...")
-
-        # Ein Kanal loest eine laufende Staffel ab: ab jetzt wird wieder
-        # durch die Kanaele gezappt, nicht durch Folgen.
-        self._folgenreihe = ()
-        self._folgen_index = -1
-
-        # In Qt Fenster einbetten
-        wid = int(self.video_container.winId())
-        self.player.play(url, window_id=wid)
-
-        # v5: Bedienleisten aktivieren. Position und Dauer kommen
-        # jetzt im Sekundentakt aus dem Player; die Spurabfrage
-        # startet verzögert über den einmaligen Timer.
-        if V5_AVAILABLE:
-            self.video_controls.set_enabled(True)
-            self.video_controls.set_playing(True)
-            self.video_controls.set_volume(self.player.volume)
-            if hasattr(self.player, "is_muted"):
-                self.video_controls.set_muted(self.player.is_muted())
-            self.audio_subtitle_bar.set_enabled(True)
-            self._tracks_versuche = 0
-            self._tracks_timer.start(1000)
+        # Gemeinsamer Kern: einbetten, Bedienleisten, Spurabfrage und
+        # Vollbildtitel. Ohne Folgenreihe loest der Kanal eine laufende
+        # Staffel ab, ab jetzt wird wieder durch die Kanaele gezappt.
+        self.spiele_in_videoflaeche(url, name)
 
     def _toggle_play(self):
         """Play/Pause umschalten — echtes Pausieren, kein Neustart des Stroms.
@@ -2486,6 +2469,64 @@ class MainWindow(QMainWindow):
         # Note: SeriesBrowser loads all series; user can find the specific one.
         # Future enhancement: auto-select series_name in the browser.
         self.status_bar.showMessage(f"Serien-Browser geoeffnet — suche: {series_name}", 3000)
+
+    def _suchtreffer_oeffnen(self, treffer):
+        """Treffer der globalen Suche im passenden Reiter öffnen und abspielen.
+
+        Früher spielte die Suche selbst über player.play; dann fehlten
+        Untertitel, Tonspuren, Spulleiste und Vollbildleiste. Jetzt landet
+        jeder Treffer im Reiter seines Typs und läuft über dessen Weg:
+        Film → Filme-Reiter (film_aus_suche_zeigen → spiele_in_videoflaeche),
+        Serie → Serien-Reiter (Staffeln und Folgen sichtbar),
+        Live → Live-TV-Reiter (Kern von _play_channel).
+        """
+        if not treffer:
+            return
+        typ = treffer.get("type", "live")
+        name = treffer.get("name", "") or ""
+        ist_xtream = bool(treffer.get("stream_id"))
+
+        if typ == "vod" and ist_xtream:
+            self._open_vod_browser()
+            if self._vod_widget is None:
+                self.status_bar.showMessage("Filme-Reiter nicht verfügbar", 4000)
+                return
+            film = {
+                "stream_id": treffer.get("stream_id"),
+                "name": name,
+                "stream_icon": treffer.get("logo", ""),
+                "rating": treffer.get("rating", ""),
+                "container_extension": treffer.get("container_ext") or "mp4",
+            }
+            self._vod_widget.film_aus_suche_zeigen(film)
+            return
+
+        if typ == "series":
+            if not ist_xtream:
+                # M3U-Serie: derselbe Weg wie aus der Kanalliste
+                self._open_series_browser_for_series(name, treffer.get("url"))
+                return
+            self._open_series_browser()
+            if self._series_widget is None:
+                self.status_bar.showMessage("Serien-Reiter nicht verfügbar", 4000)
+                return
+            serie = {
+                "series_id": treffer.get("stream_id"),
+                "name": name,
+                "cover": treffer.get("logo", ""),
+                "rating": treffer.get("rating", ""),
+            }
+            self._series_widget.serie_aus_suche_oeffnen(serie)
+            return
+
+        # Live-Kanal (und M3U-Film ohne Filme-Reiter): Live-TV-Reiter, Kern
+        # von _play_channel
+        url = treffer.get("url")
+        if not url:
+            self.status_bar.showMessage("Keine Stream-URL gefunden", 4000)
+            return
+        self.content_tabs.setCurrentIndex(TAB_LIVE_TV)
+        self.spiele_in_videoflaeche(url, name)
 
     def _open_vod_browser(self):
         """Filme Tab oeffnen (inline, nicht modal)."""
