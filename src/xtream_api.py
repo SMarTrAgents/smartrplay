@@ -434,6 +434,8 @@ class XtreamAPI:
                 "tvg_id": str(s.get("stream_id", "")),
                 "tvg_name": s.get("name", ""),
                 "type": "vod",
+                # Anbieterdatum (Unixzeit) fuer "Zuletzt hinzugefuegt"
+                "added": s.get("added"),
             }
 
         return self._lade_kategorien_parallel("get_vod_categories", "get_vod_streams", baue_kanal,
@@ -452,6 +454,8 @@ class XtreamAPI:
                 "tvg_id": str(s.get("series_id", "")),
                 "tvg_name": s.get("name", ""),
                 "type": "series",
+                # Serien tragen meist last_modified, manche Anbieter added
+                "added": s.get("last_modified") or s.get("added"),
             }
 
         return self._lade_kategorien_parallel("get_series_categories", "get_series", baue_kanal,

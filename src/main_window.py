@@ -1423,7 +1423,8 @@ class MainWindow(QMainWindow):
             # Remove placeholder
             self._vod_placeholder.setParent(None)
             # Create VodBrowser as inline widget (not modal dialog)
-            self._vod_widget = VodBrowser(api, self.player, parent=self._vod_container)
+            self._vod_widget = VodBrowser(api, self.player, parent=self._vod_container,
+                                          config=self.config, provider_id=self.current_provider_id)
             self._vod_widget.setWindowFlags(Qt.Widget)
             # Browser in die Bildlauffläche legen — sein Inhalt kann länger
             # werden als das Fenster.
@@ -1452,7 +1453,8 @@ class MainWindow(QMainWindow):
             # Remove placeholder
             self._series_placeholder.setParent(None)
             # Create SeriesBrowser as inline widget
-            self._series_widget = SeriesBrowser(api, self.player, parent=self._series_container)
+            self._series_widget = SeriesBrowser(api, self.player, parent=self._series_container,
+                                                config=self.config, provider_id=self.current_provider_id)
             self._series_widget.setWindowFlags(Qt.Widget)
             # Browser in die Bildlauffläche legen (siehe Filme-Reiter)
             self._series_scroll.setWidget(self._series_widget)

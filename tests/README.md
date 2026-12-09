@@ -18,3 +18,12 @@ echte Wiedergabe messen. Ohne Anbieter melden sie das und brechen ab.
 
 **Note:** The runs need a provider configured in the application because they measure real
 playback. Without one they say so and stop.
+
+## Gezielte Tests ohne Anbieter / Targeted tests without a provider
+
+Attrappen statt API, Wegwerf-Datenbank, kein Bildschirm, kein Netz.
+Mocks instead of the API, a throwaway database, no display, no network.
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_zuletzt_hinzugefuegt.py  # „Zuletzt hinzugefügt“
+```
