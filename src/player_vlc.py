@@ -10,7 +10,10 @@ Position sowie Dauer sind abfragbar.
 
 import logging
 import os
+import queue
 import subprocess
+import threading
+import time
 
 import vlc
 
@@ -39,11 +42,100 @@ VLC_ARGS = (
     "--no-video-title-show",
 )
 
+# Wie lange der Bedienfaden hoechstens auf libVLC wartet, in Sekunden.
+#
+# Warum es diese Grenzen gibt: libVLC haelt in fast jedem Aufruf die Sperre
+# des Eingabefadens (lock_input). stop() und set_media() halten sie, waehrend
+# sie auf das Ende des alten Eingabefadens warten. Haengt dieser in einem
+# stockenden Netzstrom, warten ALLE weiteren Aufrufe mit, auch get_time(),
+# video_set_spu() oder audio_get_track_description(). Liefen sie im
+# Bedienfaden, stuende die ganze Oberflaeche: Untertitel liessen sich nicht
+# ausschalten, das Menue reagierte nicht, GNOME bot "Beenden erzwingen" an.
+# Deshalb laeuft jeder libVLC-Aufruf in einem eigenen Arbeitsfaden, und der
+# Bedienfaden wartet nur kurz auf das Ergebnis.
+ABFRAGE_WARTEZEIT = 0.15   # Lesen: Zustand, Position, Spuren
+BEFEHL_WARTEZEIT = 0.15    # Setzen: Spur, Untertitel, Lautstaerke, Pause
+START_WARTEZEIT = 0.4      # play(): stop, set_media und play in einem Zug
+FREIGABE_WARTEZEIT = 1.5   # release() beim Programmende
+# Ab dieser Laufzeit gilt ein Auftrag als haengend. Dann fragt der
+# Bedienfaden libVLC gar nicht erst und nimmt den zuletzt bekannten Stand.
+HAENGT_AB = 0.1
+# So viele wartende Auftraege gelten ebenfalls als Stau.
+STAU_AB = 8
+
+
+class _Auftrag:
+    """Ein libVLC-Aufruf in der Warteschlange des Arbeitsfadens."""
+
+    __slots__ = ("funktion", "name", "fertig", "wert", "fehler")
+
+    def __init__(self, funktion, name):
+        self.funktion = funktion
+        self.name = name
+        self.fertig = threading.Event()
+        self.wert = None
+        self.fehler = None
+
+
+class VlcArbeitsfaden:
+    """Fuehrt libVLC-Aufrufe der Reihe nach in einem eigenen Faden aus.
+
+    Die Reihenfolge bleibt erhalten (stop vor set_media vor play). Der Faden
+    ist ein Daemon: haengt libVLC beim Programmende, haelt er den Prozess
+    nicht auf.
+    """
+
+    def __init__(self, name="VlcArbeitsfaden"):
+        self._schlange = queue.Queue()
+        self._aktiv_seit = None
+        self._aktiv_name = ""
+        self._faden = threading.Thread(target=self._schleife, name=name, daemon=True)
+        self._faden.start()
+
+    def _schleife(self):
+        while True:
+            auftrag = self._schlange.get()
+            if auftrag is None:
+                return
+            self._aktiv_name = auftrag.name
+            self._aktiv_seit = time.monotonic()
+            try:
+                auftrag.wert = auftrag.funktion()
+            except Exception as fehler:
+                auftrag.fehler = fehler
+            finally:
+                self._aktiv_seit = None
+                auftrag.fertig.set()
+
+    def einreihen(self, funktion, name=""):
+        """Auftrag anhaengen und sofort zurueckkehren."""
+        auftrag = _Auftrag(funktion, name)
+        self._schlange.put(auftrag)
+        return auftrag
+
+    def haengt(self):
+        """True, wenn der laufende Auftrag zu lange dauert oder sich Auftraege stauen."""
+        seit = self._aktiv_seit
+        if seit is not None and time.monotonic() - seit > HAENGT_AB:
+            return True
+        return self._schlange.qsize() > STAU_AB
+
+    def haengender_auftrag(self):
+        """Name des haengenden Auftrags, fuer Protokoll und Diagnose."""
+        return self._aktiv_name if self._aktiv_seit is not None else ""
+
+    def beenden(self):
+        """Den Faden nach den bereits eingereihten Auftraegen enden lassen."""
+        self._schlange.put(None)
+
 
 class VlcPlayerBackend:
     """Wiedergabe-Backend auf Basis einer einzelnen vlc.Instance.
 
-    Eine Instanz, ein MediaPlayer, keine Threads und keine Hintergrundprozesse.
+    Eine Instanz, ein MediaPlayer, ein Arbeitsfaden fuer alle libVLC-Aufrufe.
+    Der Bedienfaden wartet nie laenger als die Grenzen oben; antwortet libVLC
+    nicht rechtzeitig, liefern Abfragen den zuletzt bekannten Stand und
+    Befehle laufen im Hintergrund zu Ende.
     Jede öffentliche Methode fängt ihre Ausnahmen ab; nach außen fliegt nie
     eine Ausnahme. Fehler landen in self.last_error, im Protokoll und sind
     über get_error() abfragbar.
@@ -71,8 +163,12 @@ class VlcPlayerBackend:
         self._subtitle_file = None
         self._ytdl_process = None
         self._ytdl_pipe_read = None
+        # Zuletzt bekannter Stand aus libVLC. Ihn liefern die Abfragen, wenn
+        # libVLC gerade nicht antwortet.
+        self._stand = self._grundstand()
         self.instance = None
         self.player = None
+        self._arbeiter = VlcArbeitsfaden()
         try:
             argumente = list(VLC_ARGS)
             if extra_args:
@@ -90,6 +186,68 @@ class VlcPlayerBackend:
             logger.error(self.last_error)
 
     # ------------------------------------------------------------------
+    # Arbeitsfaden: kurze Wartezeit im Bedienfaden, Rest im Hintergrund
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _grundstand():
+        return {
+            "zustand": vlc.State.NothingSpecial,
+            "zeit": 0,
+            "laenge": 0,
+            "spulbar": False,
+            "ton": [],
+            "ut": [],
+            "ton_aktiv": -1,
+            "ut_aktiv": -1,
+        }
+
+    def _lesen(self, name, funktion):
+        """Abfrage im Arbeitsfaden. Liefert (True, Wert) oder (False, None).
+
+        Haengt libVLC bereits, wird gar nicht erst gefragt; der Aufrufer
+        nimmt dann den gemerkten Stand.
+        """
+        if self.player is None or self._released or self._arbeiter.haengt():
+            return (False, None)
+        auftrag = self._arbeiter.einreihen(funktion, name)
+        if not auftrag.fertig.wait(ABFRAGE_WARTEZEIT):
+            logger.debug("libVLC-Abfrage %s antwortet nicht rechtzeitig", name)
+            return (False, None)
+        if auftrag.fehler is not None:
+            logger.debug("libVLC-Abfrage %s fehlgeschlagen: %s", name, auftrag.fehler)
+            return (False, None)
+        return (True, auftrag.wert)
+
+    def _befehl(self, name, funktion, wartezeit=BEFEHL_WARTEZEIT):
+        """Befehl im Arbeitsfaden einreihen und hoechstens kurz warten.
+
+        Liefert (fertig, Wert, Fehler). fertig=False heisst: der Befehl laeuft
+        noch im Hintergrund und wird dort zu Ende gefuehrt, der Bedienfaden
+        ist frei.
+        """
+        haengt = self._arbeiter.haengt()
+        auftrag = self._arbeiter.einreihen(funktion, name)
+        if haengt:
+            # Je Haenger nur eine Warnung, sonst fuellt der Sekundentakt das Protokoll
+            haenger = self._arbeiter.haengender_auftrag()
+            if haenger != getattr(self, "_gemeldeter_haenger", None):
+                self._gemeldeter_haenger = haenger
+                logger.warning(
+                    "libVLC haengt in '%s', Befehle laufen im Hintergrund nach (zuerst %s)",
+                    haenger, name,
+                )
+            return (False, None, None)
+        if auftrag.fertig.wait(wartezeit):
+            return (True, auftrag.wert, auftrag.fehler)
+        logger.info("libVLC-Befehl %s dauert, er laeuft im Hintergrund zu Ende", name)
+        return (False, None, None)
+
+    def libvlc_haengt(self):
+        """True, wenn libVLC gerade in einem Aufruf festhaengt (fuer Anzeige und Tests)."""
+        return self._arbeiter.haengt()
+
+    # ------------------------------------------------------------------
     # Wiedergabe steuern
     # ------------------------------------------------------------------
 
@@ -100,7 +258,9 @@ class VlcPlayerBackend:
         gesetzt, wird das Videobild mit set_xwindow() in dieses Fenster
         eingebettet. Der Netzpuffer steht über die Instanz-Argumente auf
         3000 Millisekunden. Bei einem Fehler wird False geliefert und
-        self.last_error gesetzt.
+        self.last_error gesetzt. Antwortet libVLC nicht innerhalb von
+        START_WARTEZEIT (alter Strom haengt beim Anhalten), laeuft der Start
+        im Arbeitsfaden weiter und play() liefert True.
         """
         if self._released:
             self.last_error = "Backend wurde bereits freigegeben"
@@ -116,52 +276,70 @@ class VlcPlayerBackend:
                 logger.error(self.last_error)
                 return False
 
-            self.stop()
-            self.current_url = str(url)
+            alter_ytdl = self._ytdl_abgeben()
+            adresse = str(url)
+            self.current_url = adresse
             if window_id is not None and int(window_id) != 0:
                 self._window_id = int(window_id)
-
-            medium = None
-            try:
-                medium = self.instance.media_new(self.current_url)
+            fenster = self._window_id
+            untertitel = None
+            if self._subtitle_file and os.path.isfile(self._subtitle_file):
                 # Gemerkte Untertiteldatei einmalig an dieses Medium hängen
-                if self._subtitle_file and os.path.isfile(self._subtitle_file):
-                    medium.add_option(":sub-file=%s" % self._subtitle_file)
-                    self._subtitle_file = None
-                self.player.set_media(medium)
-            finally:
-                if medium is not None:
-                    medium.release()
+                untertitel = self._subtitle_file
+                self._subtitle_file = None
+            lautstaerke = self.volume
+            stumm = self._muted
 
-            if self._window_id is not None:
-                self.player.set_xwindow(self._window_id)
-                # Qt soll Eingaben behalten, sonst schluckt das eingebettete
-                # libvlc-Fenster Tastatur und Maus und die Bedienelemente
-                # der Anwendung wären tot.
+            def starten():
+                self._ytdl_aufraeumen(alter_ytdl)
+                self.player.stop()
+                medium = self.instance.media_new(adresse)
                 try:
-                    self.player.video_set_key_input(False)
-                    self.player.video_set_mouse_input(False)
+                    if untertitel:
+                        medium.add_option(":sub-file=%s" % untertitel)
+                    self.player.set_media(medium)
+                finally:
+                    medium.release()
+                if fenster is not None:
+                    self.player.set_xwindow(fenster)
+                    # Qt soll Eingaben behalten, sonst schluckt das eingebettete
+                    # libvlc-Fenster Tastatur und Maus und die Bedienelemente
+                    # der Anwendung wären tot.
+                    try:
+                        self.player.video_set_key_input(False)
+                        self.player.video_set_mouse_input(False)
+                    except Exception:
+                        pass
+                # Gespeicherte Lautstärke und Stummschaltung sofort anwenden,
+                # damit der neue Stream mit den erwarteten Werten startet.
+                try:
+                    self.player.audio_set_volume(lautstaerke)
+                    self.player.audio_set_mute(stumm)
                 except Exception:
+                    # Ohne aktive Audiospur lehnt libvlc das Setzen ab; die Werte
+                    # bleiben gemerkt und gelten, sobald Ton da ist.
                     pass
+                rueckgabe = self.player.play()
+                if rueckgabe != 0:
+                    logger.error("libvlc hat die Wiedergabe abgelehnt (Rückgabe %s)", rueckgabe)
+                return rueckgabe
 
-            # Gespeicherte Lautstärke und Stummschaltung sofort anwenden,
-            # damit der neue Stream mit den erwarteten Werten startet.
-            try:
-                self.player.audio_set_volume(self.volume)
-                self.player.audio_set_mute(self._muted)
-            except Exception:
-                # Ohne aktive Audiospur lehnt libvlc das Setzen ab; die Werte
-                # bleiben gemerkt und gelten für den Stream, sobald Ton da ist.
-                pass
-
-            rueckgabe = self.player.play()
-            if rueckgabe != 0:
-                self.last_error = "libvlc hat die Wiedergabe abgelehnt (Rückgabe %s)" % rueckgabe
-                logger.error(self.last_error)
-                self.current_url = None
-                return False
+            # Neuer Strom: der alte Spurstand gilt nicht mehr
+            self._stand = self._grundstand()
+            self._stand["zustand"] = vlc.State.Opening
             self.is_playing = True
             self._pause_requested = False
+            fertig, rueckgabe, fehler = self._befehl("play", starten, START_WARTEZEIT)
+            if fertig and (fehler is not None or rueckgabe != 0):
+                if fehler is not None:
+                    self.last_error = "play() fehlgeschlagen: %s" % fehler
+                else:
+                    self.last_error = "libvlc hat die Wiedergabe abgelehnt (Rückgabe %s)" % rueckgabe
+                logger.error(self.last_error)
+                self.current_url = None
+                self.is_playing = False
+                self._stand["zustand"] = vlc.State.Error
+                return False
             self.last_error = ""
             return True
         except Exception as fehler:
@@ -170,19 +348,31 @@ class VlcPlayerBackend:
             return False
 
     def stop(self):
-        """Wiedergabe anhalten, yt-dlp-Rohr schließen und Medium entladen."""
+        """Wiedergabe anhalten, yt-dlp-Rohr schließen und Medium entladen.
+
+        Kehrt sofort zurück; haengt libVLC beim Anhalten eines stockenden
+        Stroms, fuehrt der Arbeitsfaden das Anhalten zu Ende.
+        """
         if self._released:
             return
         try:
-            self._ytdl_beenden()
+            alter_ytdl = self._ytdl_abgeben()
             if self.player is not None:
-                self.player.stop()
+                def anhalten():
+                    self._ytdl_aufraeumen(alter_ytdl)
+                    self.player.stop()
+                fertig, _, fehler = self._befehl("stop", anhalten)
+                if fertig and fehler is not None:
+                    raise fehler
+            else:
+                self._ytdl_aufraeumen(alter_ytdl)
         except Exception as fehler:
             self.last_error = "stop() fehlgeschlagen: %s" % fehler
             logger.error(self.last_error)
         self.is_playing = False
         self._pause_requested = False
         self.current_url = None
+        self._stand["zustand"] = vlc.State.Stopped
 
     def pause(self):
         """Zwischen Pause und Weiter umschalten, ohne die Wiedergabe neu zu starten."""
@@ -195,7 +385,10 @@ class VlcPlayerBackend:
         try:
             if self.player is None:
                 return
-            self.player.set_pause(1 if paused else 0)
+            wert = 1 if paused else 0
+            fertig, _, fehler = self._befehl("set_pause", lambda: self.player.set_pause(wert))
+            if fertig and fehler is not None:
+                raise fehler
             # libvlc übernimmt den Befehl asynchron; die Absicht wird gemerkt,
             # damit is_paused() direkt nach dem Aufruf bereits das Ziel meldet.
             self._pause_requested = bool(paused) and self.is_playing
@@ -203,12 +396,20 @@ class VlcPlayerBackend:
             self.last_error = "set_paused() fehlgeschlagen: %s" % fehler
             logger.error(self.last_error)
 
+    def _zustand(self):
+        """libVLC-Zustand, bei haengendem libVLC der zuletzt bekannte."""
+        ok, zustand = self._lesen("get_state", lambda: self.player.get_state())
+        if ok:
+            self._stand["zustand"] = zustand
+            return zustand
+        return self._stand["zustand"]
+
     def is_paused(self):
         """True, solange die Wiedergabe pausiert ist."""
         try:
             if self.player is None:
                 return False
-            zustand = self.player.get_state()
+            zustand = self._zustand()
             if zustand == vlc.State.Paused:
                 return True
             # Während der Umschaltphase (Öffnen, Puffern, Spielen) gilt die
@@ -227,11 +428,19 @@ class VlcPlayerBackend:
     def seek_relative(self, seconds):
         """Relativ spulen, negative Werte spulen zurück. Nur bei spulbarem Medium."""
         try:
-            if self.player is None or not self.is_seekable():
+            if self.player is None:
                 return
-            jetzt_ms = self.player.get_time()
-            ziel_ms = max(0, int(jetzt_ms) + int(seconds) * 1000)
-            self.player.set_time(ziel_ms)
+            schritt_ms = int(seconds) * 1000
+
+            def spulen():
+                if self.player.is_seekable() != 1:
+                    return
+                jetzt_ms = self.player.get_time()
+                self.player.set_time(max(0, int(jetzt_ms) + schritt_ms))
+
+            fertig, _, fehler = self._befehl("seek_relative", spulen)
+            if fertig and fehler is not None:
+                raise fehler
         except Exception as fehler:
             self.last_error = "seek_relative() fehlgeschlagen: %s" % fehler
             logger.error(self.last_error)
@@ -239,9 +448,18 @@ class VlcPlayerBackend:
     def seek_to(self, seconds):
         """Absolut auf ganze Sekunden springen. Nur bei spulbarem Medium."""
         try:
-            if self.player is None or not self.is_seekable():
+            if self.player is None:
                 return
-            self.player.set_time(max(0, int(seconds)) * 1000)
+            ziel_ms = max(0, int(seconds)) * 1000
+
+            def springen():
+                if self.player.is_seekable() != 1:
+                    return
+                self.player.set_time(ziel_ms)
+
+            fertig, _, fehler = self._befehl("seek_to", springen)
+            if fertig and fehler is not None:
+                raise fehler
         except Exception as fehler:
             self.last_error = "seek_to() fehlgeschlagen: %s" % fehler
             logger.error(self.last_error)
@@ -251,7 +469,10 @@ class VlcPlayerBackend:
         try:
             if self.player is None:
                 return False
-            return self.player.is_seekable() == 1
+            ok, wert = self._lesen("is_seekable", lambda: self.player.is_seekable())
+            if ok:
+                self._stand["spulbar"] = (wert == 1)
+            return self._stand["spulbar"]
         except Exception as fehler:
             logger.debug("is_seekable() fehlgeschlagen: %s", fehler)
             return False
@@ -264,11 +485,14 @@ class VlcPlayerBackend:
         try:
             if self.player is None:
                 return (0, 0)
-            position_ms = self.player.get_time()
-            dauer_ms = self.player.get_length()
-            position = int(position_ms) // 1000 if position_ms and position_ms > 0 else 0
-            dauer = int(dauer_ms) // 1000 if dauer_ms and dauer_ms > 0 else 0
-            return (position, dauer)
+            ok, werte = self._lesen(
+                "get_position", lambda: (self.player.get_time(), self.player.get_length())
+            )
+            if ok:
+                position_ms, dauer_ms = werte
+                self._stand["zeit"] = int(position_ms) // 1000 if position_ms and position_ms > 0 else 0
+                self._stand["laenge"] = int(dauer_ms) // 1000 if dauer_ms and dauer_ms > 0 else 0
+            return (self._stand["zeit"], self._stand["laenge"])
         except Exception as fehler:
             logger.debug("get_position() fehlgeschlagen: %s", fehler)
             return (0, 0)
@@ -285,11 +509,11 @@ class VlcPlayerBackend:
             return
         self.volume = wert
         try:
-            if self.player is not None:
-                self.player.audio_set_volume(wert)
+            if self.player is not None and not self._released:
+                # Ohne aktive Audiospur nimmt libvlc den Wert nicht an; er bleibt
+                # gemerkt und wird beim nächsten play() erneut angewendet.
+                self._befehl("audio_set_volume", lambda: self.player.audio_set_volume(wert))
         except Exception as fehler:
-            # Ohne aktive Audiospur nimmt libvlc den Wert nicht an; er bleibt
-            # gemerkt und wird beim nächsten play() erneut angewendet.
             logger.debug("audio_set_volume fehlgeschlagen: %s", fehler)
 
     def get_volume(self):
@@ -303,9 +527,10 @@ class VlcPlayerBackend:
     def set_muted(self, muted):
         """True = stumm schalten, False = Ton einschalten."""
         self._muted = bool(muted)
+        wert = self._muted
         try:
-            if self.player is not None:
-                self.player.audio_set_mute(self._muted)
+            if self.player is not None and not self._released:
+                self._befehl("audio_set_mute", lambda: self.player.audio_set_mute(wert))
         except Exception as fehler:
             logger.debug("audio_set_mute fehlgeschlagen: %s", fehler)
 
@@ -318,7 +543,7 @@ class VlcPlayerBackend:
         try:
             if self.player is None or self._released or not self.is_playing:
                 return False
-            zustand = self.player.get_state()
+            zustand = self._zustand()
             return zustand in (
                 vlc.State.Playing,
                 vlc.State.Paused,
@@ -333,69 +558,120 @@ class VlcPlayerBackend:
     # Tonspuren und Untertitel
     # ------------------------------------------------------------------
 
+    def _spuren_lesen(self):
+        """Laeuft im Arbeitsfaden: alle Spurangaben in einem Zug."""
+        ton = []
+        for spur_id, name in self.player.audio_get_track_description() or []:
+            if int(spur_id) == -1:
+                continue  # libvlc-Eintrag "Disable" ist keine echte Tonspur
+            ton.append((int(spur_id), self._spurname(name)))
+        ut = []
+        for spur_id, name in self.player.video_get_spu_description() or []:
+            if int(spur_id) == -1:
+                ut.append((-1, "Aus"))
+            else:
+                ut.append((int(spur_id), self._spurname(name)))
+        if not any(spuren_id == -1 for spuren_id, _ in ut):
+            # Der Ausschalter gehört auch dann in die Liste, wenn libvlc
+            # ihn gerade nicht meldet.
+            ut.insert(0, (-1, "Aus"))
+        return {
+            "ton": ton,
+            "ut": ut,
+            "ton_aktiv": int(self.player.audio_get_track()),
+            "ut_aktiv": int(self.player.video_get_spu()),
+        }
+
+    def get_track_state(self):
+        """Ton- und Untertitelspuren samt aktiver Spur in einem Zug.
+
+        Liefert ein Wörterbuch mit "ton", "ut" (Listen aus (id, Name)),
+        "ton_aktiv", "ut_aktiv" (id, -1 = keine/aus) und "frisch" (False,
+        wenn libVLC nicht antwortete und der gemerkte Stand geliefert wird).
+        """
+        try:
+            ok, werte = (False, None)
+            if self.player is not None:
+                ok, werte = self._lesen("spuren", self._spuren_lesen)
+            if ok:
+                self._stand.update(werte)
+            return {
+                "ton": list(self._stand["ton"]),
+                "ut": list(self._stand["ut"]) or [(-1, "Aus")],
+                "ton_aktiv": self._stand["ton_aktiv"],
+                "ut_aktiv": self._stand["ut_aktiv"],
+                "frisch": bool(ok),
+            }
+        except Exception as fehler:
+            logger.debug("get_track_state() fehlgeschlagen: %s", fehler)
+            return {"ton": [], "ut": [(-1, "Aus")], "ton_aktiv": -1, "ut_aktiv": -1, "frisch": False}
+
     def get_audio_tracks(self):
         """Verfügbare Tonspuren als Liste von (id, Name)."""
-        try:
-            if self.player is None:
-                return []
-            beschreibung = self.player.audio_get_track_description()
-            ergebnis = []
-            for spur_id, name in beschreibung or []:
-                if int(spur_id) == -1:
-                    continue  # libvlc-Eintrag "Disable" ist keine echte Tonspur
-                ergebnis.append((int(spur_id), self._spurname(name)))
-            return ergebnis
-        except Exception as fehler:
-            logger.debug("get_audio_tracks() fehlgeschlagen: %s", fehler)
-            return []
+        return self.get_track_state()["ton"]
+
+    def get_subtitle_tracks(self):
+        """Verfügbare Untertitelspuren als Liste von (id, Name). id -1 bedeutet aus."""
+        return self.get_track_state()["ut"]
 
     def set_audio_track(self, track_id):
-        """Tonspur wählen. Liefert False, wenn libvlc die Spur nicht annimmt."""
+        """Tonspur wählen. Liefert False, wenn libvlc die Spur nicht annimmt.
+
+        Antwortet libVLC nicht sofort, wird die Wahl im Hintergrund
+        nachgeholt und True geliefert.
+        """
         try:
-            if self.player is None:
+            if self.player is None or self._released:
                 return False
-            rueckgabe = self.player.audio_set_track(int(track_id))
+            spur = int(track_id)
+
+            def setzen():
+                rueckgabe = self.player.audio_set_track(spur)
+                if rueckgabe != 0:
+                    logger.error("Tonspur %s nicht wählbar (Rückgabe %s)", spur, rueckgabe)
+                return rueckgabe
+
+            self._stand["ton_aktiv"] = spur
+            fertig, rueckgabe, fehler = self._befehl("audio_set_track", setzen)
+            if not fertig:
+                return True
+            if fehler is not None:
+                raise fehler
             if rueckgabe == 0:
                 return True
             self.last_error = "Tonspur %s nicht wählbar (Rückgabe %s)" % (track_id, rueckgabe)
-            logger.error(self.last_error)
             return False
         except Exception as fehler:
             self.last_error = "set_audio_track() fehlgeschlagen: %s" % fehler
             logger.error(self.last_error)
             return False
 
-    def get_subtitle_tracks(self):
-        """Verfügbare Untertitelspuren als Liste von (id, Name). id -1 bedeutet aus."""
-        try:
-            if self.player is None:
-                return []
-            beschreibung = self.player.video_get_spu_description()
-            ergebnis = []
-            for spur_id, name in beschreibung or []:
-                if int(spur_id) == -1:
-                    ergebnis.append((-1, "Aus"))
-                else:
-                    ergebnis.append((int(spur_id), self._spurname(name)))
-            if not any(spuren_id == -1 for spuren_id, _ in ergebnis):
-                # Der Ausschalter gehört auch dann in die Liste, wenn libvlc
-                # ihn gerade nicht meldet.
-                ergebnis.insert(0, (-1, "Aus"))
-            return ergebnis
-        except Exception as fehler:
-            logger.debug("get_subtitle_tracks() fehlgeschlagen: %s", fehler)
-            return []
-
     def set_subtitle_track(self, track_id):
-        """Untertitelspur wählen, -1 schaltet die Untertitel aus."""
+        """Untertitelspur wählen, -1 schaltet die Untertitel aus.
+
+        Antwortet libVLC nicht sofort, wird die Wahl im Hintergrund
+        nachgeholt und True geliefert; die Oberfläche bleibt bedienbar.
+        """
         try:
-            if self.player is None:
+            if self.player is None or self._released:
                 return False
-            rueckgabe = self.player.video_set_spu(int(track_id))
+            spur = int(track_id)
+
+            def setzen():
+                rueckgabe = self.player.video_set_spu(spur)
+                if rueckgabe != 0:
+                    logger.error("Untertitelspur %s nicht wählbar (Rückgabe %s)", spur, rueckgabe)
+                return rueckgabe
+
+            self._stand["ut_aktiv"] = spur
+            fertig, rueckgabe, fehler = self._befehl("video_set_spu", setzen)
+            if not fertig:
+                return True
+            if fehler is not None:
+                raise fehler
             if rueckgabe == 0:
                 return True
             self.last_error = "Untertitelspur %s nicht wählbar (Rückgabe %s)" % (track_id, rueckgabe)
-            logger.error(self.last_error)
             return False
         except Exception as fehler:
             self.last_error = "set_subtitle_track() fehlgeschlagen: %s" % fehler
@@ -415,23 +691,31 @@ class VlcPlayerBackend:
                 logger.error(self.last_error)
                 return False
             self._subtitle_file = os.path.abspath(path)
-            if self.player is None:
+            if self.player is None or self._released:
                 return True
-            medium = None
-            try:
+            pfad = self._subtitle_file
+
+            def anhaengen():
                 medium = self.player.get_media()
-            except Exception:
-                medium = None
-            if medium is None:
-                # Es ist kein Medium geladen, der Pfad gilt für den nächsten Start.
+                if medium is None:
+                    # Es ist kein Medium geladen, der Pfad gilt für den nächsten Start.
+                    return None
+                try:
+                    adresse = "file://%s" % pfad
+                    return vlc.libvlc_media_player_add_slave(
+                        self.player, 0, adresse.encode("utf-8"), True
+                    )
+                finally:
+                    medium.release()
+
+            fertig, rueckgabe, fehler = self._befehl("add_slave", anhaengen)
+            if not fertig:
+                # Läuft im Hintergrund; der gemerkte Pfad bleibt als Rückfall
                 return True
-            try:
-                adresse = "file://%s" % self._subtitle_file
-                rueckgabe = vlc.libvlc_media_player_add_slave(
-                    self.player, 0, adresse.encode("utf-8"), True
-                )
-            finally:
-                medium.release()
+            if fehler is not None:
+                raise fehler
+            if rueckgabe is None:
+                return True
             if rueckgabe == 0:
                 # Sofort aktiv, ein erneutes Anhängen beim nächsten play()
                 # derselben Quelle ist nicht nötig.
@@ -450,9 +734,14 @@ class VlcPlayerBackend:
     def set_subtitle_delay(self, delay_ms):
         """Untertitel-Versatz in Millisekunden setzen."""
         try:
-            if self.player is None:
+            if self.player is None or self._released:
                 return
-            self.player.video_set_spu_delay(int(delay_ms))
+            wert = int(delay_ms)
+            fertig, _, fehler = self._befehl(
+                "video_set_spu_delay", lambda: self.player.video_set_spu_delay(wert)
+            )
+            if fertig and fehler is not None:
+                raise fehler
         except Exception as fehler:
             self.last_error = "set_subtitle_delay() fehlgeschlagen: %s" % fehler
             logger.error(self.last_error)
@@ -470,7 +759,7 @@ class VlcPlayerBackend:
         try:
             if self.player is None or self._released:
                 return "stopped"
-            zustand = self.player.get_state()
+            zustand = self._zustand()
             if zustand == vlc.State.Playing:
                 return "playing"
             if zustand == vlc.State.Paused:
@@ -488,40 +777,50 @@ class VlcPlayerBackend:
             return "stopped"
 
     def release(self):
-        """Alles freigeben, für das Programmende. Darf mehrfach aufgerufen werden."""
+        """Alles freigeben, für das Programmende. Darf mehrfach aufgerufen werden.
+
+        Wartet höchstens FREIGABE_WARTEZEIT; hängt libVLC, endet das Programm
+        trotzdem (der Arbeitsfaden ist ein Daemon).
+        """
         if self._released:
             return
         self._released = True
         self.is_playing = False
         self.current_url = None
         self._pause_requested = False
-        try:
-            self._ytdl_beenden()
-        except Exception as fehler:
-            logger.error("yt-dlp-Bereinigung fehlgeschlagen: %s", fehler)
-        try:
-            if self.player is not None:
+        alter_ytdl = self._ytdl_abgeben()
+        spieler = self.player
+        instanz = self.instance
+        self.player = None
+        self.instance = None
+
+        def freigeben():
+            try:
+                self._ytdl_aufraeumen(alter_ytdl)
+            except Exception as fehler:
+                logger.error("yt-dlp-Bereinigung fehlgeschlagen: %s", fehler)
+            if spieler is not None:
                 try:
-                    self.player.stop()
+                    spieler.stop()
                 except Exception as fehler:
                     logger.debug("stop() vor der Freigabe fehlgeschlagen: %s", fehler)
                 try:
-                    medium = self.player.get_media()
+                    medium = spieler.get_media()
                     if medium is not None:
                         medium.release()
                 except Exception:
                     pass
-                self.player.release()
-                self.player = None
-        except Exception as fehler:
-            self.last_error = "Player-Freigabe fehlgeschlagen: %s" % fehler
-            logger.error(self.last_error)
-        try:
-            if self.instance is not None:
-                self.instance.release()
-                self.instance = None
-        except Exception as fehler:
-            self.last_error = "Instanz-Freigabe fehlgeschlagen: %s" % fehler
+                spieler.release()
+            if instanz is not None:
+                instanz.release()
+
+        auftrag = self._arbeiter.einreihen(freigeben, "release")
+        self._arbeiter.beenden()
+        if not auftrag.fertig.wait(FREIGABE_WARTEZEIT):
+            logger.warning("libVLC gibt nicht rechtzeitig frei, das Programm endet trotzdem")
+            return
+        if auftrag.fehler is not None:
+            self.last_error = "Player-Freigabe fehlgeschlagen: %s" % auftrag.fehler
             logger.error(self.last_error)
 
     # ------------------------------------------------------------------
@@ -608,19 +907,31 @@ class VlcPlayerBackend:
             return name.decode("utf-8", "replace")
         return str(name)
 
-    def _ytdl_beenden(self):
-        """Laufenden yt-dlp-Prozess beenden und das Lese-Ende der Pipe schließen."""
-        prozess = self._ytdl_process
+    def _ytdl_abgeben(self):
+        """Laufendes yt-dlp-Paar (Prozess, Lese-Ende) aus dem Zustand nehmen.
+
+        Läuft im Bedienfaden und blockiert nicht; das eigentliche Beenden
+        übernimmt _ytdl_aufraeumen im Arbeitsfaden.
+        """
+        paar = (self._ytdl_process, self._ytdl_pipe_read)
         self._ytdl_process = None
+        self._ytdl_pipe_read = None
+        return paar
+
+    def _ytdl_aufraeumen(self, paar):
+        """yt-dlp-Prozess beenden und das Lese-Ende der Pipe schließen (wartet bis 0,4 s)."""
+        prozess, lese_fd = paar
         if prozess is not None:
             self._prozess_beenden(prozess)
-        lese_fd = self._ytdl_pipe_read
-        self._ytdl_pipe_read = None
         if lese_fd is not None:
             try:
                 os.close(lese_fd)
             except OSError:
                 pass
+
+    def _ytdl_beenden(self):
+        """Laufenden yt-dlp-Prozess beenden und das Lese-Ende der Pipe schließen."""
+        self._ytdl_aufraeumen(self._ytdl_abgeben())
 
     @staticmethod
     def _prozess_beenden(prozess):

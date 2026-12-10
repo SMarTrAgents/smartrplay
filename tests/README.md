@@ -27,3 +27,13 @@ Mocks instead of the API, a throwaway database, no display, no network.
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python tests/test_zuletzt_hinzugefuegt.py  # „Zuletzt hinzugefügt“
 ```
+
+## Blockadeprüfung ohne Bildschirm / Offscreen blocking check
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/blockade_offscreen.py   # 17 Prüfsätze
+```
+
+Braucht keinen Anbieter und kein Netz: toter Server als lokaler Socket, Wegwerf-Datenbank,
+libVLC-Attrappe, die in `video_set_spu` hängt. Misst per Herzschlag, dass der Bedienfaden
+nie länger als 200 ms steht.

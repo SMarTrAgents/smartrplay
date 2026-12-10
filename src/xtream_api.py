@@ -34,6 +34,11 @@ INHALT_TIMEOUT = 45
 # Diese Abrufe liefern Inhalte und bekommen die lange Frist.
 INHALTS_ACTIONS = {"get_series", "get_vod_streams", "get_live_streams",
                    "get_series_info", "get_vod_info"}
+# Die Anmeldung soll bei totem Server schnell scheitern. Gemessen am
+# 09.12.2026: mit API_TIMEOUT (8 s) und einer Wiederholung dauerte der
+# Fehlschlag 16,6 s, die Oberflaeche zeigte so lange gar nichts. Mit 4 s
+# liegt der Fehlschlag bei rund 8,5 s; gesunde Anmeldungen brauchen 0,3 s.
+ANMELDE_TIMEOUT = 4
 MAX_CHANNELS_PER_CALL = 500
 MAX_PARALLEL_ABRUFE = 4   # Gemessen: bei 8 drosselt der Anbieter und antwortet mit 404
 WIEDERHOLUNG_WARTEZEIT = 0.5
@@ -155,13 +160,30 @@ class XtreamAPI:
 
     def authenticate(self):
         """Server-Authentifizierung pruefen."""
+        daten, _grund = self.authenticate_mit_grund()
+        return daten
+
+    def authenticate_mit_grund(self, zeitlimit=ANMELDE_TIMEOUT):
+        """Anmeldung pruefen und den Grund eines Fehlschlags nennen.
+
+        Liefert (Daten, Grund). Grund ist "ok", "netz" (Server nicht
+        erreichbar, Zeitueberschreitung, Verbindungs- oder HTTP-Fehler) oder
+        "abgelehnt" (Server antwortet, nimmt die Zugangsdaten aber nicht an).
+        Nur bei "abgelehnt" stimmt etwas mit dem Abo nicht; bei "netz" darf
+        die Oberflaeche mit der gespeicherten Liste weiterarbeiten.
+        """
         try:
-            data = self._request("")
-            if data and "user_info" in data:
-                return data
-            return None
-        except Exception:
-            return None
+            data = self._request("", zeitlimit=zeitlimit)
+        except Exception as e:
+            logger.warning(f"Anmeldung: Server nicht erreichbar ({e})")
+            return (None, "netz")
+        if isinstance(data, dict) and "user_info" in data:
+            info = data.get("user_info") or {}
+            # Xtream meldet abgelehnte Zugangsdaten mit auth=0
+            if str(info.get("auth", "1")) == "0":
+                return (None, "abgelehnt")
+            return (data, "ok")
+        return (None, "abgelehnt")
 
     def get_live_categories(self):
         return self._request("get_live_categories")

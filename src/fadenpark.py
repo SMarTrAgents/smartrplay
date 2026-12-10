@@ -29,6 +29,24 @@ logger = logging.getLogger('SMarTrPlay')
 # Modulweite Ablage. Sie ueberlebt jedes Fenster und jeden Reiter.
 _GEPARKTE_FAEDEN = []
 
+# Hoechstens so lange wartet der Bedienfaden auf einen endenden Faden.
+# Gemessen am 09.12.2026 bei nicht antwortendem Server: jeder Kanalklick
+# entsorgte den noch laufenden EPG-Faden mit wait(3000), die Oberflaeche
+# stand bei vier Klicks neun Sekunden lang, GNOME bot "Beenden erzwingen"
+# an. Ein Faden, der nach dieser kurzen Frist noch laeuft, wird geparkt;
+# das ist sicher, weil er abgenabelt ist und modulweit gehalten wird.
+BEDIENFADEN_WARTEGRENZE_MS = 50
+
+
+def _im_bedienfaden():
+    """True, wenn der Aufruf aus dem Qt-Hauptfaden (Bedienfaden) kommt."""
+    try:
+        from PyQt5.QtCore import QCoreApplication, QThread
+        app = QCoreApplication.instance()
+        return app is not None and QThread.currentThread() is app.thread()
+    except Exception:
+        return False
+
 
 def parke_faden(thread, name=""):
     """Einen noch laufenden Faden abnabeln und bis zu seinem Ende aufheben."""
@@ -67,9 +85,13 @@ def entsorge_faden(thread, wartezeit_ms=3000, name=""):
 
     Reihenfolge: Abbruchflag setzen, begrenzt warten, dann entweder loeschen
     oder abnabeln und parken. Wirft nie eine Ausnahme nach aussen.
+    Im Bedienfaden wird hoechstens BEDIENFADEN_WARTEGRENZE_MS gewartet, ganz
+    gleich, was der Aufrufer verlangt: die Oberflaeche darf nie stehen.
     """
     if thread is None:
         return
+    if _im_bedienfaden():
+        wartezeit_ms = min(int(wartezeit_ms), BEDIENFADEN_WARTEGRENZE_MS)
 
     try:
         if hasattr(thread, "cancel"):

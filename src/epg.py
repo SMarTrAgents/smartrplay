@@ -223,7 +223,11 @@ class XtreamEpgClient:
                 data = resp.read().decode("utf-8", errors="replace")
             return json.loads(data)
         except (URLError, HTTPError, json.JSONDecodeError, OSError) as exc:
-            logger.error(f"API-Fehler fuer {url}: {exc}")
+            # Zugangsdaten nie ins Protokoll (gefunden am 09.12.2026: das
+            # Kennwort stand im Klartext in smartrplay.log)
+            import re as _re
+            sicher = _re.sub(r"(password|username)=[^&]*", r"\1=GEHEIM", str(url))
+            logger.error(f"API-Fehler fuer {sicher}: {exc}")
             return None
 
     @staticmethod

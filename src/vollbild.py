@@ -48,12 +48,17 @@ class VollbildLeiste(QWidget):
     lautstaerke = pyqtSignal(int)
     zappliste_um = pyqtSignal()
     kanal_weiter = pyqtSignal(int)
+    untertitel_um = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.NoFocus)
         self._schiebt = False
+        # Kurzer Hinweis im Titelfeld (z. B. "Untertitel aus"); solange er
+        # steht, ueberschreibt stand() den Titel nicht.
+        self._hinweis_timer = QTimer(self)
+        self._hinweis_timer.setSingleShot(True)
 
         aussen = QVBoxLayout(self)
         aussen.setContentsMargins(18, 12, 18, 14)
@@ -107,6 +112,10 @@ class VollbildLeiste(QWidget):
         self.b_liste.clicked.connect(self.zappliste_um.emit)
         reihe.addWidget(self.b_liste)
 
+        self.b_untertitel = _knopf("UT", "Untertitel aus und ein (Taste U)")
+        self.b_untertitel.clicked.connect(self.untertitel_um.emit)
+        reihe.addWidget(self.b_untertitel)
+
         self.b_stumm = _knopf("\U0001f50a", "Stumm schalten (Taste M)")
         self.b_stumm.clicked.connect(self.stumm_um.emit)
         reihe.addWidget(self.b_stumm)
@@ -150,8 +159,13 @@ class VollbildLeiste(QWidget):
             self.regler.blockSignals(True)
             self.regler.setValue(int(laut))
             self.regler.blockSignals(False)
-        if titel and self.titel.text() != titel:
+        if titel and self.titel.text() != titel and not self._hinweis_timer.isActive():
             self.titel.setText(titel[:60])
+
+    def hinweis(self, text, ms=2500):
+        """Kurze Rueckmeldung gut sichtbar im Titelfeld anzeigen."""
+        self.titel.setText(text)
+        self._hinweis_timer.start(ms)
 
     def platziere(self, rahmen):
         breite = max(900, int(rahmen.width() * 0.92))
