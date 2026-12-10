@@ -4,8 +4,11 @@
 import json
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from zuletzt_hinzugefuegt import zeitstempel
 
 
 class Config:
@@ -183,6 +186,21 @@ class Config:
             if "vollstaendig" not in spalten:
                 conn.execute("ALTER TABLE cache_meta ADD COLUMN vollstaendig INTEGER DEFAULT 1")
 
+            # Spalten für „Zuletzt hinzugefügt“ nachtragen (abwärtskompatibel):
+            # added = Anbieterdatum als Unixzeit (Filme: added, Serien:
+            # last_modified), erstmals_gesehen = Unixzeit, zu der SMarTrPlay
+            # den Eintrag zum ersten Mal gespeichert hat. Beide dürfen leer
+            # sein; alte Zeilen behalten ihren Inhalt unverändert.
+            kanal_spalten = [zeile[1] for zeile in conn.execute("PRAGMA table_info(channels)")]
+            if "added" not in kanal_spalten:
+                conn.execute("ALTER TABLE channels ADD COLUMN added INTEGER")
+            if "erstmals_gesehen" not in kanal_spalten:
+                conn.execute("ALTER TABLE channels ADD COLUMN erstmals_gesehen INTEGER")
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_channels_zuletzt
+                ON channels(provider_id, type, added)
+            """)
+
     def get_setting(self, key, default=None):
         with self._verbindung() as conn:
             row = conn.execute(
@@ -225,6 +243,42 @@ class Config:
             conn.execute("DELETE FROM channels WHERE provider_id = ?", (provider_id,))
             conn.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
 
+    @staticmethod
+    def _kanal_schluessel(tvg_id, url):
+        """Wiedererkennung eines Eintrags über Neuladungen hinweg."""
+        return str(tvg_id) if tvg_id else (url or "")
+
+    def _erstmals_karte_lesen(self, conn, provider_id, content_type=None):
+        """Liest die bisherigen „erstmals gesehen“-Zeiten vor dem Ersetzen.
+
+        Schlüssel ist (type, tvg_id oder url). Ohne diese Karte würde jede
+        Neuladung den Zeitpunkt auf jetzt setzen und alles wäre „neu“.
+        """
+        query = "SELECT type, tvg_id, url, erstmals_gesehen FROM channels WHERE provider_id = ? AND erstmals_gesehen IS NOT NULL"
+        params = [provider_id]
+        if content_type:
+            query += " AND type = ?"
+            params.append(content_type)
+        karte = {}
+        for typ, tvg_id, url, gesehen in conn.execute(query, params):
+            karte[(typ, self._kanal_schluessel(tvg_id, url))] = gesehen
+        return karte
+
+    def _kanal_zeilen(self, provider_id, channels, standard_typ, erstmals):
+        """Baut die Einfügezeilen inklusive added und erstmals_gesehen."""
+        jetzt = int(time.time())
+        daten = []
+        for ch in channels:
+            typ = ch.get("type", standard_typ)
+            tvg_id = ch.get("tvg_id", "")
+            url = ch.get("url", "")
+            gesehen = erstmals.get((typ, self._kanal_schluessel(tvg_id, url)), jetzt)
+            daten.append((provider_id, ch.get("name", ""), url,
+                          ch.get("logo", ""), ch.get("category", ""),
+                          tvg_id, ch.get("tvg_name", ""), typ,
+                          zeitstempel(ch.get("added")), gesehen))
+        return daten
+
     def add_channels(self, provider_id, channels):
         """Speichert Kanäle eines Providers und ersetzt dessen alte Bestände.
 
@@ -232,18 +286,13 @@ class Config:
         Transaktion geschrieben. Einzelne Einfügebefehle in einer Schleife
         wären bei großen Playlists um ein Vielfaches langsamer.
         """
-        daten = [
-            (provider_id, ch.get("name", ""), ch.get("url", ""),
-             ch.get("logo", ""), ch.get("category", ""),
-             ch.get("tvg_id", ""), ch.get("tvg_name", ""),
-             ch.get("type", "live"))
-            for ch in channels
-        ]
         with self._verbindung() as conn:
+            erstmals = self._erstmals_karte_lesen(conn, provider_id)
+            daten = self._kanal_zeilen(provider_id, channels, "live", erstmals)
             conn.execute("DELETE FROM channels WHERE provider_id = ?", (provider_id,))
             conn.executemany(
-                """INSERT INTO channels (provider_id, name, url, logo, category, tvg_id, tvg_name, type)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO channels (provider_id, name, url, logo, category, tvg_id, tvg_name, type, added, erstmals_gesehen)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 daten
             )
 
@@ -465,24 +514,47 @@ class Config:
         Wie add_channels werden alle Zeilen mit einem einzigen executemany
         in einer Transaktion geschrieben.
         """
-        daten = [
-            (provider_id, ch.get("name", ""), ch.get("url", ""),
-             ch.get("logo", ""), ch.get("category", ""),
-             ch.get("tvg_id", ""), ch.get("tvg_name", ""),
-             ch.get("type", content_type))
-            for ch in channels
-        ]
         with self._verbindung() as conn:
+            erstmals = self._erstmals_karte_lesen(conn, provider_id, content_type)
+            daten = self._kanal_zeilen(provider_id, channels, content_type, erstmals)
             # Nur Kanäle dieses Typs für diesen Provider löschen
             conn.execute(
                 "DELETE FROM channels WHERE provider_id = ? AND type = ?",
                 (provider_id, content_type)
             )
             conn.executemany(
-                """INSERT INTO channels (provider_id, name, url, logo, category, tvg_id, tvg_name, type)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO channels (provider_id, name, url, logo, category, tvg_id, tvg_name, type, added, erstmals_gesehen)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 daten
             )
+
+    def get_zuletzt_hinzugefuegt(self, provider_id, content_type, limit=300):
+        """Neueste Einträge eines Typs über alle Kategorien, neueste zuerst.
+
+        Zuerst Einträge mit Anbieterdatum (added absteigend), danach solche
+        nur mit „erstmals gesehen“, ganz hinten Einträge ohne jede Zeit.
+        Liefert eine Liste von dicts.
+        """
+        with self._verbindung() as conn:
+            rows = conn.execute(
+                """SELECT id, name, url, logo, category, tvg_id, added, erstmals_gesehen
+                   FROM channels WHERE provider_id = ? AND type = ?
+                   ORDER BY (added IS NULL OR added <= 0), added DESC,
+                            (erstmals_gesehen IS NULL), erstmals_gesehen DESC, id
+                   LIMIT ?""",
+                (provider_id, content_type, int(limit))
+            ).fetchall()
+        spalten = ("id", "name", "url", "logo", "category", "tvg_id", "added", "erstmals_gesehen")
+        return [dict(zip(spalten, r)) for r in rows]
+
+    def erstmals_gesehen_karte(self, provider_id, content_type):
+        """Zuordnung tvg_id -> erstmals gesehen (Unixzeit) für einen Typ."""
+        with self._verbindung() as conn:
+            rows = conn.execute(
+                "SELECT tvg_id, erstmals_gesehen FROM channels WHERE provider_id = ? AND type = ? AND erstmals_gesehen IS NOT NULL",
+                (provider_id, content_type)
+            ).fetchall()
+        return {str(t): g for t, g in rows if t}
 
     def get_channel_count_by_type(self, provider_id, content_type):
         """Gibt die Anzahl der gespeicherten Kanäle eines Typs zurück."""

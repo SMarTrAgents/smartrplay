@@ -43,6 +43,7 @@ from theme import (
     ACCENT_CYAN, ACCENT_PURPLE, ACCENT_VIOLET, get_font
 )
 import fadenpark
+from zuletzt_hinzugefuegt import KATEGORIE_ZULETZT, TITEL_ZULETZT, lade_zuletzt
 
 # ----------------------------------------------------------------------
 # Constants
@@ -92,14 +93,27 @@ class SeriesLoaderThread(QThread):
     finished = pyqtSignal(list)
     error = pyqtSignal(str)
 
-    def __init__(self, api, category_id=None, parent=None):
+    def __init__(self, api, category_id=None, parent=None,
+                 vorrat=None, config=None, provider_id=None):
         super().__init__(parent)
         self.api = api
         self.category_id = category_id
+        # Nur fuer die Ueberkategorie "Zuletzt hinzugefuegt" (KATEGORIE_ZULETZT)
+        self.vorrat = vorrat
+        self.config = config
+        self.provider_id = provider_id
+        self.gesamtbestand = None
 
     def run(self):
         try:
-            series_list = self.api.get_series(self.category_id) or []
+            if self.category_id == KATEGORIE_ZULETZT:
+                series_list, self.gesamtbestand = lade_zuletzt(
+                    "series", self.api, self.vorrat, self.config, self.provider_id)
+            else:
+                series_list = self.api.get_series(self.category_id) or []
+                if self.category_id is None:
+                    # Ohne Kategorie liefert der Anbieter den vollen Bestand
+                    self.gesamtbestand = series_list
             self.finished.emit(series_list)
         except Exception as e:
             self.error.emit(str(e))
@@ -231,10 +245,14 @@ class SeriesCoverLoaderThread(QThread):
 class SeriesBrowser(QDialog):
     """Series Browser Dialog mit Kategorien, Serien, Seasons und Episoden."""
 
-    def __init__(self, api, player, parent=None):
+    def __init__(self, api, player, parent=None, config=None, provider_id=None):
         super().__init__(parent)
         self.api = api
         self.player = player
+        # Zwischenspeicher fuer "Zuletzt hinzugefuegt" (optional)
+        self.config = config
+        self.provider_id = provider_id
+        self._aktuelle_kategorie = None
         self.current_series_id = None
         self.current_season_key = None
         self.all_series = []           # vollstaendige Series-Liste fuer Suche
@@ -565,6 +583,12 @@ class SeriesBrowser(QDialog):
         """Kategorien im Hintergrund laden."""
         self.category_list.clear()
 
+        # Eigene Ueberkategorie ganz oben
+        zuletzt = QListWidgetItem(TITEL_ZULETZT)
+        zuletzt.setData(Qt.UserRole, KATEGORIE_ZULETZT)
+        zuletzt.setToolTip("Die neuesten Serien aus allen Kategorien, neueste zuerst")
+        self.category_list.addItem(zuletzt)
+
         # "Alle" Eintrag immer vorhanden
         all_item = QListWidgetItem("Alle Kategorien")
         all_item.setData(Qt.UserRole, None)
@@ -606,11 +630,15 @@ class SeriesBrowser(QDialog):
             self._cover_loader.wait(2000)
 
         self._stop_bg_threads()
+        # Behaltenen Bestand verwerfen, damit Suche und "Zuletzt
+        # hinzugefuegt" nach dem Aktualisieren neue Eintraege sehen
+        self._gesamtbestand = None
         self._load_categories()
         self._load_series()
 
     def _load_series(self, category_id=None):
         """Series-Liste im Hintergrund laden."""
+        self._aktuelle_kategorie = category_id
         self.series_list.clear()
         self.seasons_list.clear()
         self.episodes_list.clear()
@@ -631,7 +659,9 @@ class SeriesBrowser(QDialog):
 
         self._cleanup_bg_threads()
 
-        loader = SeriesLoaderThread(self.api, category_id, self)
+        loader = SeriesLoaderThread(self.api, category_id, self,
+                                    vorrat=self._gesamtbestand, config=self.config,
+                                    provider_id=self.provider_id)
         loader.finished.connect(self._on_series_loaded)
         loader.error.connect(self._on_series_error)
         self._bg_threads.append(loader)
@@ -639,10 +669,24 @@ class SeriesBrowser(QDialog):
 
     def _on_series_loaded(self, series_list):
         """Series-Liste empfangen und mit Covers anzeigen."""
+        faden = self.sender()
+        if isinstance(faden, SeriesLoaderThread):
+            if faden.category_id != self._aktuelle_kategorie:
+                # Antwort einer inzwischen abgewaehlten Kategorie verwerfen
+                if faden.gesamtbestand is not None and self._gesamtbestand is None:
+                    self._gesamtbestand = faden.gesamtbestand
+                return
+            if faden.gesamtbestand is not None and self._gesamtbestand is None:
+                # Voller Bestand: die Suche muss ihn nicht noch einmal holen
+                self._gesamtbestand = faden.gesamtbestand
         self.progress.hide()
         self.all_series = series_list
         count = len(series_list)
-        self.status_label.setText("{0} Series gefunden.".format(count))
+        if self._aktuelle_kategorie == KATEGORIE_ZULETZT:
+            self.status_label.setText(
+                "Zuletzt hinzugef\u00fcgt: die {0} neuesten Serien aus allen Kategorien".format(count))
+        else:
+            self.status_label.setText("{0} Series gefunden.".format(count))
         self._populate_series_list(series_list)
         # Kam eine Serie aus der globalen Suche, bleibt sie ausgewaehlt,
         # auch wenn die Gesamtliste erst danach eintrifft.

@@ -26,6 +26,7 @@ MAX_TREFFER_SUCHE = 500
 from xtream_api import XtreamAPI
 from player import PlayerBackend
 import fadenpark
+from zuletzt_hinzugefuegt import KATEGORIE_ZULETZT, TITEL_ZULETZT, lade_zuletzt
 
 # SMarTr Brand Colors
 COLOR_BG = "#0A0F1E"
@@ -268,16 +269,33 @@ class VodLoaderThread(QThread):
         super().__init__(parent)
         self.api = None
         self.category_id = None
+        self.vorrat = None
+        self.config = None
+        self.provider_id = None
+        # Nach "Zuletzt hinzugefuegt" mit Gesamtabruf: der volle Bestand,
+        # damit die Suche ihn nicht noch einmal holen muss.
+        self.gesamtbestand = None
 
-    def start(self, api, category_id):
-        """Thread starten mit API-Instanz und Category-ID."""
+    def start(self, api, category_id, vorrat=None, config=None, provider_id=None):
+        """Thread starten mit API-Instanz und Category-ID.
+
+        vorrat, config und provider_id braucht nur die Ueberkategorie
+        "Zuletzt hinzugefuegt" (KATEGORIE_ZULETZT).
+        """
         self.api = api
         self.category_id = category_id
+        self.vorrat = vorrat
+        self.config = config
+        self.provider_id = provider_id
         super().start()
 
     def run(self):
         try:
-            streams = self.api.get_vod_streams(self.category_id) or []
+            if self.category_id == KATEGORIE_ZULETZT:
+                streams, self.gesamtbestand = lade_zuletzt(
+                    "vod", self.api, self.vorrat, self.config, self.provider_id)
+            else:
+                streams = self.api.get_vod_streams(self.category_id) or []
             self.finished.emit(streams)
         except Exception as e:
             self.error.emit(str(e))
@@ -722,10 +740,13 @@ class VodInfoDialog(QDialog):
 class VodBrowser(QDialog):
     """Hauptdialog VOD Browser mit Kategorien, Filmen und Suche."""
 
-    def __init__(self, api, player=None, parent=None):
+    def __init__(self, api, player=None, parent=None, config=None, provider_id=None):
         super().__init__(parent)
         self.api = api
         self.player = player or PlayerBackend()
+        # Zwischenspeicher fuer "Zuletzt hinzugefuegt" (optional)
+        self.config = config
+        self.provider_id = provider_id
         self.categories = []
         self.current_streams = []
         # Mastersuche: der gesamte Filmbestand, einmal geholt und behalten.
@@ -738,6 +759,7 @@ class VodBrowser(QDialog):
         self._item_widgets = {}
         self._zombie_threads = []       # noch laufende Faeden, die spaeter aufgeraeumt werden
         self._letzte_aktivierung = 0.0  # Zeitschutz gegen doppelte Aktivierung
+        self._aktuelle_kategorie = None
 
         self._init_ui()
         self._load_categories()
@@ -816,9 +838,16 @@ class VodBrowser(QDialog):
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
 
+        # Eigene Ueberkategorie ganz oben, auch wenn der Anbieter gerade
+        # keine Kategorien liefert.
+        self.cat_list.clear()
+        zuletzt = QListWidgetItem(TITEL_ZULETZT)
+        zuletzt.setData(Qt.UserRole, KATEGORIE_ZULETZT)
+        zuletzt.setToolTip("Die neuesten Filme aus allen Kategorien, neueste zuerst")
+        self.cat_list.addItem(zuletzt)
+
         try:
             self.categories = self.api.get_vod_categories() or []
-            self.cat_list.clear()
             for cat in self.categories:
                 cat_id = cat.get("category_id", "")
                 cat_name = cat.get("category_name", "Unknown")
@@ -838,6 +867,7 @@ class VodBrowser(QDialog):
 
     def _load_streams(self, category_id):
         """VOD Streams fuer eine Kategorie laden (im Hintergrund)."""
+        self._aktuelle_kategorie = category_id
         self.status_label.setText("Lade Filme...")
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
@@ -862,12 +892,18 @@ class VodBrowser(QDialog):
         self.loader_thread = VodLoaderThread(self)
         self.loader_thread.finished.connect(self._on_streams_loaded)
         self.loader_thread.error.connect(self._on_streams_error)
-        self.loader_thread.start(self.api, category_id)
+        self.loader_thread.start(self.api, category_id, vorrat=self._gesamtbestand,
+                                 config=self.config, provider_id=self.provider_id)
 
     def _on_streams_loaded(self, streams):
         """Wenn Streams geladen wurden."""
         self.current_streams = streams
         self.progress.setVisible(False)
+        zuletzt = self._aktuelle_kategorie == KATEGORIE_ZULETZT
+        faden = self.sender()
+        if (isinstance(faden, VodLoaderThread) and faden.gesamtbestand is not None
+                and self._gesamtbestand is None):
+            self._gesamtbestand = faden.gesamtbestand
 
         if not streams:
             self.status_label.setText("Keine Filme in dieser Kategorie")
@@ -894,7 +930,11 @@ class VodBrowser(QDialog):
                 cover_urls.append(icon_url)
 
         self.movie_list.setUpdatesEnabled(True)
-        self.status_label.setText(f"{len(streams)} Filme geladen")
+        if zuletzt:
+            self.status_label.setText(
+                f"Zuletzt hinzugef\u00fcgt: die {len(streams)} neuesten Filme aus allen Kategorien")
+        else:
+            self.status_label.setText(f"{len(streams)} Filme geladen")
 
         # Covers im Hintergrund laden
         if cover_urls:
