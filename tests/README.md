@@ -18,3 +18,13 @@ echte Wiedergabe messen. Ohne Anbieter melden sie das und brechen ab.
 
 **Note:** The runs need a provider configured in the application because they measure real
 playback. Without one they say so and stop.
+
+## Blockadeprüfung ohne Bildschirm / Offscreen blocking check
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/blockade_offscreen.py   # 17 Prüfsätze
+```
+
+Braucht keinen Anbieter und kein Netz: toter Server als lokaler Socket, Wegwerf-Datenbank,
+libVLC-Attrappe, die in `video_set_spu` hängt. Misst per Herzschlag, dass der Bedienfaden
+nie länger als 200 ms steht.

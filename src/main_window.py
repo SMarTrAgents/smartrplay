@@ -27,7 +27,7 @@ from vollbild import VollbildLeiste, ZappListe
 from config import Config
 from debug_server import DebugServer
 from m3u_parser import M3UParser
-from xtream_api import XtreamAPI
+from xtream_api import XtreamAPI, API_TIMEOUT, ANMELDE_TIMEOUT
 from player import PlayerBackend
 
 # VLC-Backend bevorzugt: Es steuert libvlc direkt, deshalb wirken Pause,
@@ -193,12 +193,18 @@ class LoadPlaylistThread(QThread):
     progress = pyqtSignal(str, int, int)  # status_text, current, total
     finished = pyqtSignal(list, str)  # channels, content_type
     error = pyqtSignal(str)
+    # Server nicht erreichbar (Grund "netz"); die Oberflaeche zeigt dann die
+    # gespeicherte Liste weiter und versucht es spaeter erneut.
+    offline = pyqtSignal(str)
 
     CACHE_MAX_AGE = 3600  # 1 Stunde in Sekunden
 
     def __init__(self, provider_type, url, username=None, password=None,
-                 provider_id=None, load_type='live', config=None):
+                 provider_id=None, load_type='live', config=None,
+                 anmelde_zeitlimit=None):
         super().__init__()
+        # Frist fuer die Anmeldung in Sekunden; None = Vorgabe der XtreamAPI
+        self.anmelde_zeitlimit = anmelde_zeitlimit
         self.provider_type = provider_type
         self.url = url
         self.username = username
@@ -260,10 +266,20 @@ class LoadPlaylistThread(QThread):
                 # 1. Authentifizierung
                 _log.info(f"[{_time.time()-t0:.2f}s] Xtream: authenticating...")
                 self.progress.emit("Authentifiziere...", 0, 3)
-                auth = api.authenticate()
+                if self.anmelde_zeitlimit is not None:
+                    auth, grund = api.authenticate_mit_grund(zeitlimit=self.anmelde_zeitlimit)
+                else:
+                    auth, grund = api.authenticate_mit_grund()
+                if self._cancelled:
+                    return
                 if not auth:
-                    _log.error(f"[{_time.time()-t0:.2f}s] Xtream: auth FAILED")
-                    self.error.emit("Authentifizierung fehlgeschlagen. Server: " + self.url + " User: " + str(self.username))
+                    _log.error(f"[{_time.time()-t0:.2f}s] Xtream: auth FAILED (Grund: {grund})")
+                    if grund == "netz":
+                        # Kein Abofehler: der Server antwortet nicht. Die
+                        # gespeicherte Liste bleibt sichtbar.
+                        self.offline.emit("Server nicht erreichbar")
+                    else:
+                        self.error.emit("Anmeldung abgelehnt. Bitte Zugangsdaten des Anbieters prüfen.")
                     return
                 ui = auth.get("user_info", {})
                 _log.info(f"[{_time.time()-t0:.2f}s] Xtream: auth OK — status={ui.get('status','unknown')} exp={ui.get('exp_date','unknown')}")
@@ -635,6 +651,34 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(self.btn_add_provider)
 
         main_layout.addWidget(header)
+
+        # --- Hinweisleiste: Server nicht erreichbar (nicht modal) ---
+        # Ersetzt den modalen Fehlerdialog beim Laden. Große, fette Schrift
+        # und hoher Kontrast (dunkel auf Bernstein, etwa 12:1), weil der
+        # Besitzer eine Sehschwäche hat. Die Oberfläche bleibt bedienbar.
+        self.server_hinweis = QFrame()
+        self.server_hinweis.setObjectName("serverHinweis")
+        self.server_hinweis.setStyleSheet(
+            "#serverHinweis { background-color: #FFD166; border-bottom: 2px solid #10141C; }"
+            "#serverHinweis QLabel { color: #10141C; font-size: 20px; font-weight: 800; }"
+            "#serverHinweis QPushButton { background-color: #10141C; color: #FFD166;"
+            " font-size: 18px; font-weight: 800; padding: 6px 14px; border-radius: 6px; }"
+        )
+        hinweis_layout = QHBoxLayout(self.server_hinweis)
+        hinweis_layout.setContentsMargins(16, 8, 16, 8)
+        self.server_hinweis_text = QLabel("")
+        self.server_hinweis_text.setWordWrap(True)
+        hinweis_layout.addWidget(self.server_hinweis_text, stretch=1)
+        self.server_hinweis_knopf = QPushButton("Jetzt erneut versuchen")
+        self.server_hinweis_knopf.clicked.connect(self._server_erneut_versuchen)
+        hinweis_layout.addWidget(self.server_hinweis_knopf)
+        self.server_hinweis.setVisible(False)
+        main_layout.addWidget(self.server_hinweis)
+
+        # Späterer erneuter Versuch, wenn der Server nicht erreichbar war
+        self._wiederholung_timer = QTimer(self)
+        self._wiederholung_timer.setSingleShot(True)
+        self._wiederholung_timer.timeout.connect(self._server_erneut_versuchen)
 
         # --- Main Splitter: Left (Tabs) | Right (Video) ---
         main_splitter = QSplitter(Qt.Horizontal)
@@ -1160,6 +1204,11 @@ class MainWindow(QMainWindow):
             self.audio_subtitle_bar.audio_track_changed.connect(self._on_audio_track_changed)
             self.audio_subtitle_bar.subtitle_changed.connect(self._on_subtitle_changed)
             self.audio_subtitle_bar.subtitle_delay_changed.connect(self._on_subtitle_delay)
+            # Der Knopf „neu erkennen“ fragte bisher ffprobe mit einer Adresse,
+            # die nie gesetzt wurde (wirkungslos; ffprobe hätte außerdem eine
+            # zweite Verbindung zum Anbieter geöffnet). Jetzt fragt er libVLC.
+            self.audio_subtitle_bar.btn_refresh.clicked.connect(
+                lambda: self._lade_spuren_vom_player(erzwingen=True))
 
         # Fuer das Vollbild: die Geschwister des Videobilds werden dort versteckt.
         self.player_widget = player_widget
@@ -1762,14 +1811,25 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-    def _load_playlist(self, provider_id):
-        """Playlist fuer Provider laden (Optimized v2 - Lazy Loading + Cache)."""
+    def _load_playlist(self, provider_id, wiederholung=False):
+        """Playlist fuer Provider laden (Optimized v2 - Lazy Loading + Cache).
+
+        Die gespeicherte Liste erscheint sofort, noch vor der Anmeldung. Bei
+        totem Server stand die Oberfläche sonst 16 Sekunden leer und zeigte
+        danach einen modalen Fehlerdialog (gemessen am 09.12.2026).
+        wiederholung=True ist der stille erneute Versuch im Hintergrund.
+        """
         logger = logging.getLogger('SMarTrPlay.MainWindow')
-        logger.info(f"=== _load_playlist START === provider_id={provider_id}")
+        logger.info(f"=== _load_playlist START === provider_id={provider_id} wiederholung={wiederholung}")
         provider = self.config.get_provider(provider_id)
         if not provider:
             logger.error(f"Provider {provider_id} nicht gefunden")
             return
+        if not wiederholung:
+            # Neuer Ladevorgang: alte Wiederholung und alten Hinweis verwerfen
+            self._wiederholung_timer.stop()
+            self._wiederholung_versuche = 0
+            self._server_hinweis_verbergen()
 
         ptype = provider[2]
         url = provider[3]
@@ -1803,19 +1863,24 @@ class MainWindow(QMainWindow):
         self.lazy_thread = None
 
         self.current_provider_id = provider_id
-        self.loading_bar.setVisible(True)
-        self.loading_bar.setRange(0, 100)
-        self.loading_bar.setValue(0)
-        self.status_bar.showMessage(f"Lade Playlist von {provider[1]}...")
+        if not wiederholung:
+            self._gespeicherte_liste_zeigen(provider_id)
+            self.loading_bar.setVisible(True)
+            self.loading_bar.setRange(0, 100)
+            self.loading_bar.setValue(0)
+            self.status_bar.showMessage(f"Lade Playlist von {provider[1]}...")
 
         # LoadPlaylistThread mit provider_id, load_type und config
         load_type = 'live'  # Erste Ladung: nur Live TV
         if ptype == 'xtream':
+            # Erster Versuch mit kurzer Anmeldefrist (schnelle Rückmeldung),
+            # Wiederholungen im Hintergrund mit der geduldigeren Vorgabe.
             self.load_thread = LoadPlaylistThread(
                 ptype, url, username, password,
                 provider_id=provider_id,
                 load_type=load_type,
-                config=self.config
+                config=self.config,
+                anmelde_zeitlimit=(API_TIMEOUT if wiederholung else ANMELDE_TIMEOUT),
             )
         else:
             # M3U: alles laden (kein Lazy Loading fuer M3U)
@@ -1829,7 +1894,68 @@ class MainWindow(QMainWindow):
         self.load_thread.progress.connect(self._on_load_progress)
         self.load_thread.finished.connect(self._on_playlist_loaded)
         self.load_thread.error.connect(self._on_playlist_error)
+        self.load_thread.offline.connect(self._on_playlist_offline)
         self.load_thread.start()
+
+    def _gespeicherte_liste_zeigen(self, provider_id):
+        """Gespeicherte Kanäle sofort anzeigen, ganz gleich wie alt der Cache ist.
+
+        Zwei kleine Datenbankabfragen (gemessen 10 bis 20 ms); das Netz wird
+        dabei nicht angefasst.
+        """
+        try:
+            anzahl = 0
+            for typ in ("live", "vod", "series"):
+                anzahl += self.config.get_channel_count_by_type(provider_id, typ) or 0
+            if anzahl <= 0:
+                return
+            self._update_categories()
+            self._update_channels()
+            logger.info(f"Gespeicherte Liste sofort angezeigt: {anzahl} Einträge")
+        except Exception as e:
+            logger.warning(f"Gespeicherte Liste nicht anzeigbar: {e}")
+
+    def _hat_gespeicherte_liste(self):
+        try:
+            pid = self.current_provider_id
+            return bool(pid) and (self.config.get_channel_count_by_type(pid, "live") or 0) > 0
+        except Exception:
+            return False
+
+    def _server_hinweis_zeigen(self, text):
+        self.server_hinweis_text.setText(text)
+        self.server_hinweis.setVisible(True)
+
+    def _server_hinweis_verbergen(self):
+        self.server_hinweis.setVisible(False)
+
+    def _wiederholung_planen(self):
+        """Nächsten stillen Versuch planen: 30 s, 60 s, 120 s, dann alle 5 min."""
+        versuche = getattr(self, "_wiederholung_versuche", 0)
+        sekunden = min(300, 30 * (2 ** versuche))
+        self._wiederholung_versuche = versuche + 1
+        self._wiederholung_timer.start(sekunden * 1000)
+        return sekunden
+
+    def _server_erneut_versuchen(self):
+        """Erneuter Ladeversuch im Hintergrund, ohne die Liste zu leeren."""
+        if not self.current_provider_id:
+            return
+        self._wiederholung_timer.stop()
+        self.server_hinweis_text.setText("Verbinde erneut mit dem Server ...")
+        self._load_playlist(self.current_provider_id, wiederholung=True)
+
+    def _on_playlist_offline(self, grund):
+        """Server nicht erreichbar: gespeicherte Liste bleibt, kein Dialog."""
+        logger.warning(f"Playlist: {grund}, gespeicherte Liste bleibt sichtbar")
+        self.loading_bar.setVisible(False)
+        sekunden = self._wiederholung_planen()
+        if self._hat_gespeicherte_liste():
+            text = "Server nicht erreichbar, zeige gespeicherte Liste."
+        else:
+            text = "Server nicht erreichbar. Es ist noch keine Liste gespeichert."
+        self._server_hinweis_zeigen(f"{text} Neuer Versuch in {sekunden} Sekunden.")
+        self.status_bar.showMessage(text, 10000)
 
     def _on_load_progress(self, status_text, current, total):
         """Progress-Update vom LoadPlaylistThread."""
@@ -1846,6 +1972,9 @@ class MainWindow(QMainWindow):
         logger = logging.getLogger('SMarTrPlay.MainWindow')
         logger.info(f"=== _on_playlist_loaded === type={content_type}, channels={len(channels)}")
         self.loading_bar.setVisible(False)
+        self._wiederholung_timer.stop()
+        self._wiederholung_versuche = 0
+        self._server_hinweis_verbergen()
 
         provider_id = self.current_provider_id
         if not provider_id:
@@ -1963,8 +2092,21 @@ class MainWindow(QMainWindow):
         logger = logging.getLogger('SMarTrPlay.MainWindow')
         logger.error(f"Playlist Fehler: {error_msg}")
         self.loading_bar.setVisible(False)
-        self.status_bar.showMessage(f"Fehler: {error_msg}")
-        QMessageBox.warning(self, "Playlist Fehler", error_msg)
+        # Kein modaler Dialog mehr: er verdeckte beim Start die Liste und
+        # sperrte das Fenster, bis er bestätigt war. Erste Zeile genügt,
+        # der Rest (Ablaufverfolgung) steht im Protokoll.
+        kurz = (error_msg or "").strip().splitlines()[0][:200] if error_msg else "unbekannter Fehler"
+        self.status_bar.showMessage(f"Fehler: {kurz}", 10000)
+        if "Anmeldung abgelehnt" in kurz:
+            self._server_hinweis_zeigen(kurz)
+            return
+        sekunden = self._wiederholung_planen()
+        if self._hat_gespeicherte_liste():
+            self._server_hinweis_zeigen(
+                f"Laden fehlgeschlagen, zeige gespeicherte Liste. Neuer Versuch in {sekunden} Sekunden.")
+        else:
+            self._server_hinweis_zeigen(
+                f"Laden fehlgeschlagen: {kurz}. Neuer Versuch in {sekunden} Sekunden.")
 
     # =========================================================================
     # CATEGORIES / CHANNELS
@@ -2232,14 +2374,20 @@ class MainWindow(QMainWindow):
         if V5_AVAILABLE and hasattr(self.player, "is_muted"):
             self.video_controls.set_muted(self.player.is_muted())
 
-    def _lade_spuren_vom_player(self):
+    def _lade_spuren_vom_player(self, erzwingen=True):
         """v5: Ton- und Untertitelspuren vom Player abfragen, Felder füllen.
 
         Der einmalige QTimer ruft diese Methode etwa eine Sekunde nach dem
-        Kanalstart im Bedienfaden auf; libvlc hat das Medium dann meist
-        ausgewertet. Die Abfrage blockiert die Oberfläche dadurch nicht.
-        Meldet der Player noch keine Tonspur, wird der Timer bis zu fünfmal
-        erneut gestartet, bevor die Felder im Grundzustand bleiben.
+        Kanalstart auf, danach gleicht _check_player alle drei Sekunden ab
+        (erzwingen=False): Untertitelspuren tauchen in TS-Strömen oft erst
+        später auf. Die Abfrage läuft über den VLC-Arbeitsfaden und wartet
+        höchstens 150 ms; hängt libVLC, kommt der gemerkte Stand.
+
+        Gemessen am 09.12.2026: das Feld zeigte nur „Aus“ (eine
+        Untertitelspur laut Protokoll), während libVLC eine später erkannte
+        Spur einschaltete. „Aus“ war schon gewählt, also löste die Auswahl
+        nichts aus: der Untertitel ließ sich nicht ausschalten. Deshalb wird
+        hier auch die AKTIVE Spur im Feld markiert.
         """
         if not (V5_AVAILABLE and self.player.is_playing and self.player.is_running()):
             return
@@ -2247,42 +2395,61 @@ class MainWindow(QMainWindow):
             # Alter ffplay-Rückfall: keine Spurabfrage möglich, Felder leer lassen
             return
 
-        ton_spuren = self.player.get_audio_tracks()
-        ut_spuren = self.player.get_subtitle_tracks()
+        if hasattr(self.player, "get_track_state"):
+            stand = self.player.get_track_state()
+        else:
+            stand = {"ton": self.player.get_audio_tracks(),
+                     "ut": self.player.get_subtitle_tracks(),
+                     "ton_aktiv": None, "ut_aktiv": None, "frisch": True}
+        ton_spuren = stand["ton"]
+        ut_spuren = stand["ut"]
 
         # Noch keine Tonspur erkannt: Mediauswertung offenbar noch nicht weit
         # genug — in einer Sekunde erneut versuchen (höchstens fünfmal).
-        if not ton_spuren:
+        if erzwingen and not ton_spuren:
             versuche = getattr(self, "_tracks_versuche", 0) + 1
             self._tracks_versuche = versuche
             if versuche < 5:
                 self._tracks_timer.start(1000)
                 return
 
+        # Kurz nach einer Wahl des Nutzers die Markierung nicht zurückdrehen:
+        # libVLC übernimmt die Wahl eventuell erst im Hintergrund.
+        import time as _time
+        frisch_gewaehlt = _time.monotonic() - getattr(self, "_spurwahl_zeit", 0.0) < 3.0
+        ton_aktiv = None if frisch_gewaehlt else stand.get("ton_aktiv")
+        ut_aktiv = None if frisch_gewaehlt else stand.get("ut_aktiv")
+
+        signatur = (tuple(ton_spuren), tuple(ut_spuren), ton_aktiv, ut_aktiv)
+        if not erzwingen and signatur == getattr(self, "_spuren_signatur", None):
+            return
+        self._spuren_signatur = signatur
+
         leiste = self.audio_subtitle_bar
 
-        # Tonspuren eintragen; die Spur-Id reist als Datenfeld mit und wird
-        # bei der Auswahl wieder an set_audio_track übergeben.
-        leiste.audio_combo.blockSignals(True)
-        leiste.audio_combo.clear()
-        for spur_id, name in ton_spuren:
-            leiste.audio_combo.addItem(name or f"Spur {spur_id}", str(spur_id))
-        if leiste.audio_combo.count() == 0:
-            leiste.audio_combo.addItem("Standard", "default")
-        leiste.audio_combo.blockSignals(False)
+        def fuellen(feld, spuren, aktiv, leer_text, leer_key, vorsilbe):
+            bisher = feld.currentData()
+            feld.blockSignals(True)
+            feld.clear()
+            for spur_id, name in spuren:
+                feld.addItem(name or f"{vorsilbe} {spur_id}", str(spur_id))
+            if feld.count() == 0:
+                feld.addItem(leer_text, leer_key)
+            ziel = str(aktiv) if aktiv is not None else bisher
+            index = feld.findData(ziel) if ziel is not None else -1
+            if index >= 0:
+                feld.setCurrentIndex(index)
+            feld.blockSignals(False)
 
-        # Untertitelspuren eintragen; die Id -1 ist der Eintrag „Aus“.
-        leiste.subtitle_combo.blockSignals(True)
-        leiste.subtitle_combo.clear()
-        for spur_id, name in ut_spuren:
-            leiste.subtitle_combo.addItem(name or f"UT {spur_id}", str(spur_id))
-        if leiste.subtitle_combo.count() == 0:
-            leiste.subtitle_combo.addItem("Aus", "off")
-        leiste.subtitle_combo.blockSignals(False)
+        # Die Spur-Id reist als Datenfeld mit und wird bei der Auswahl wieder
+        # an set_audio_track bzw. set_subtitle_track übergeben; -1 ist „Aus“.
+        fuellen(leiste.audio_combo, ton_spuren, ton_aktiv, "Standard", "default", "Spur")
+        fuellen(leiste.subtitle_combo, ut_spuren, ut_aktiv, "Aus", "-1", "UT")
 
         logger.info(
             f"Spuren vom Player geladen: {len(ton_spuren)} Tonspuren, "
-            f"{len(ut_spuren)} Untertitelspuren"
+            f"{len(ut_spuren)} Untertitelspuren, aktiv Ton={stand.get('ton_aktiv')} "
+            f"UT={stand.get('ut_aktiv')}"
         )
 
     def _on_audio_track_changed(self, track_key):
@@ -2296,6 +2463,8 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             self.status_bar.showMessage(f"Audio-Spur: {track_key} unbekannt", 3000)
             return
+        import time as _time
+        self._spurwahl_zeit = _time.monotonic()
         bezeichnung = self.audio_subtitle_bar.audio_combo.currentText() or track_key
         if self.player.set_audio_track(spur_id):
             self.status_bar.showMessage(f"Audio-Spur: {bezeichnung}", 3000)
@@ -2311,9 +2480,18 @@ class MainWindow(QMainWindow):
         try:
             spur_id = int(sub_key)
         except (TypeError, ValueError):
-            # „off“ oder ein unbekannter Schlüssel bedeuten: Untertitel aus
-            self.status_bar.showMessage("Untertitel: Aus", 3000)
-            return
+            # „off“ oder ein unbekannter Schlüssel bedeuten: Untertitel aus.
+            # Früher endete die Methode hier, ohne den Player zu fragen —
+            # „Aus“ zeigte die Statuszeile, der Untertitel blieb aber an.
+            spur_id = -1
+        self._untertitel_setzen(spur_id)
+
+    def _untertitel_setzen(self, spur_id):
+        """Untertitelspur setzen; kehrt sofort zurück (VLC-Arbeitsfaden)."""
+        import time as _time
+        self._spurwahl_zeit = _time.monotonic()
+        if spur_id != -1:
+            self._letzte_untertitelspur = spur_id
         if self.player.set_subtitle_track(spur_id):
             if spur_id == -1:
                 self.status_bar.showMessage("Untertitel: Aus", 3000)
@@ -2322,6 +2500,37 @@ class MainWindow(QMainWindow):
                 self.status_bar.showMessage(f"Untertitel: {bezeichnung}", 3000)
         else:
             self.status_bar.showMessage(f"Untertitel-Spur {spur_id} nicht wählbar", 3000)
+        if self._vollbild_leiste is not None and self._vollbild_aktiv:
+            self._vollbild_leiste.hinweis("Untertitel aus" if spur_id == -1 else "Untertitel an")
+
+    def _untertitel_umschalten(self):
+        """Untertitel aus- oder wieder einschalten (Taste U, Knopf UT im Vollbild).
+
+        Das Feld der Bedienleiste wird sofort nachgezogen.
+        """
+        if not (hasattr(self.player, "set_subtitle_track") and self.player.is_playing):
+            return
+        stand = self.player.get_track_state() if hasattr(self.player, "get_track_state") else {}
+        aktiv = stand.get("ut_aktiv", -1)
+        if aktiv is not None and aktiv != -1:
+            ziel = -1
+        else:
+            spuren = [i for i, _ in stand.get("ut", []) if i != -1]
+            gemerkt = getattr(self, "_letzte_untertitelspur", None)
+            ziel = gemerkt if gemerkt in spuren else (spuren[0] if spuren else None)
+            if ziel is None:
+                if self._vollbild_leiste is not None and self._vollbild_aktiv:
+                    self._vollbild_leiste.hinweis("Keine Untertitel vorhanden")
+                self.status_bar.showMessage("Keine Untertitel vorhanden", 3000)
+                return
+        if V5_AVAILABLE:
+            feld = self.audio_subtitle_bar.subtitle_combo
+            index = feld.findData(str(ziel))
+            if index >= 0:
+                feld.blockSignals(True)
+                feld.setCurrentIndex(index)
+                feld.blockSignals(False)
+        self._untertitel_setzen(ziel)
 
     def _on_subtitle_delay(self, delay_ms):
         """v5: Untertitel-Verzögerung unmittelbar an den Player durchreichen."""
@@ -2391,6 +2600,11 @@ class MainWindow(QMainWindow):
             # ausgrauen, statt Klicks wirkungslos laufen zu lassen
             spulbar = self.player.is_seekable() if hasattr(self.player, "is_seekable") else False
             self.video_controls.set_seekable(spulbar)
+            # Spuren alle drei Sekunden abgleichen (später erkannte Untertitel,
+            # von libVLC selbst eingeschaltete Spur)
+            self._spur_takt = getattr(self, "_spur_takt", 0) + 1
+            if self._spur_takt % 3 == 0 and not self._tracks_timer.isActive():
+                self._lade_spuren_vom_player(erzwingen=False)
 
         # Die schwebende Vollbildleiste bekommt denselben Stand wie die feste.
         if self._vollbild_aktiv and self._vollbild_leiste is not None and self._vollbild_leiste.isVisible():
@@ -2917,6 +3131,7 @@ class MainWindow(QMainWindow):
             self._vollbild_leiste.lautstaerke.connect(self._vollbild_lautstaerke)
             self._vollbild_leiste.zappliste_um.connect(self._zappliste_umschalten)
             self._vollbild_leiste.kanal_weiter.connect(self._zappe_um)
+            self._vollbild_leiste.untertitel_um.connect(self._untertitel_umschalten)
         if not hasattr(self, "_leiste_timer"):
             self._leiste_timer = QTimer(self)
             self._leiste_timer.setSingleShot(True)
@@ -3171,6 +3386,10 @@ class MainWindow(QMainWindow):
                 return
             if taste == Qt.Key_M:
                 self._vollbild_stumm()
+                return
+            if taste == Qt.Key_U:
+                self._untertitel_umschalten()
+                self._leiste_zeigen()
                 return
             if taste in (Qt.Key_Plus, Qt.Key_Equal):
                 self._vollbild_lautstaerke(min(100, int(getattr(self.player, "volume", 50)) + 5))
