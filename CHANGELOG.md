@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v6.0.0] — One Player, Recently Added & No More Freezes — 2026-12-10
+
+### Changed
+- 🔍 **Search plays in the main player.** A search result now opens the matching tab
+  (Movies, Series or Live TV) and plays through the same path as that tab, so subtitles,
+  audio tracks, the seek bar, skip buttons and the fullscreen bar are always there.
+  A series opens directly with its seasons and episodes instead of a hint dialog.
+- 🎬 The **Play** button in the movie details dialog no longer opens a separate VLC
+  window without controls; it plays in the video area too.
+- 🧵 **The interface never waits on a hanging thread or a stalled stream.** All libVLC
+  calls run on their own worker queue, and the UI thread waits at most a few
+  milliseconds for background threads (series covers included).
+
+### Added
+- 🆕 **"Recently added"** — a SMarTrPlay-only category on top of Movies and Series that
+  lists the newest 300 entries across all categories. Uses the provider's date and
+  falls back to the time SMarTrPlay first saw an entry. Old databases migrate on start.
+- 📶 **Offline start.** If the server does not answer, the saved list appears at once,
+  with a large, non-modal notice and a "Try again now" button; retries run on their own.
+- 💬 **Subtitles off really means off**, the active track is marked, tracks are re-read
+  every 3 s, and fullscreen has a subtitle button (`UT`, key `U`).
+- 🧪 New offscreen checks: `abnahme-suche-reiter.py`, `test_zuletzt_hinzugefuegt.py`,
+  `blockade_offscreen.py`.
+
+### Security
+- The EPG log no longer writes the subscription password in clear text.
+
+---
+
 ## [v5.0.0] — VLC, Fullscreen & Master Search — 2026-09-20
 
 ### Changed

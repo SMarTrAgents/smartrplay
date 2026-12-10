@@ -6,7 +6,7 @@
 #define MeinHersteller "SMarTrAgents"
 #define MeineSeite "https://smartragents.ai"
 #ifndef MeineVersion
-  #define MeineVersion "5.0.0"
+  #define MeineVersion "6.0.0"
 #endif
 
 [Setup]

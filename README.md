@@ -151,7 +151,7 @@ python3 -m venv .venv --system-site-packages
 **Linux AppImage:**
 ```bash
 .venv/bin/pip install pyinstaller
-bash build/linux/build-appimage.sh 5.0.0     # → dist/SMarTrPlay-5.0.0-x86_64.AppImage
+bash build/linux/build-appimage.sh 6.0.0     # → dist/SMarTrPlay-6.0.0-x86_64.AppImage
 ```
 
 **Windows installer:** built by GitHub Actions

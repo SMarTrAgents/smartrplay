@@ -15,7 +15,7 @@ class Config:
     """Zentrale Konfiguration für SMarTrPlay."""
 
     APP_NAME = "SMarTrPlay"
-    APP_VERSION = "1.0.0"
+    APP_VERSION = "6.0.0"
     APP_AUTHOR = "SMarTrAgents"
 
     # Pfade

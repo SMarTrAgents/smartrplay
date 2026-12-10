@@ -91,7 +91,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("SMarTrPlay")
     app.setApplicationDisplayName("SMarTrPlay - IPTV Player")
-    app.setApplicationVersion("1.0.0")
+    app.setApplicationVersion("6.0.0")
     app.setOrganizationName("SMarTrAgents")
 
     # Apply SMarTr Brand Theme

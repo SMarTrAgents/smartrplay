@@ -9,7 +9,7 @@
 # libVLC wird NICHT mitgeliefert: die Wiedergabe nutzt das systemeigene VLC.
 set -euo pipefail
 
-VERSION="${1:-5.0.0}"
+VERSION="${1:-6.0.0}"
 WURZEL="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ARBEIT="$WURZEL/build/linux/arbeit"
 APPDIR="$ARBEIT/SMarTrPlay.AppDir"

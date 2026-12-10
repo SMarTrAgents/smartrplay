@@ -554,6 +554,23 @@ class SeriesBrowser(QDialog):
         self._cover_loader = SeriesCoverLoaderThread(self)
         self._cover_loader.cover_loaded.connect(self._on_cover_loaded)
 
+    def _cover_loader_ersetzen(self):
+        """Laufenden Cover-Lader abnabeln und einen frischen anlegen.
+
+        Frueher wurde hier im Bedienfaden bis zu 2 s auf den alten Faden
+        gewartet (ein Cover-Download haengt bei totem Server). Jetzt wird
+        er nur noch begrenzt entsorgt bzw. geparkt, die Oberflaeche steht nie.
+        """
+        alt = self._cover_loader
+        if alt is not None:
+            alt.stop()
+            try:
+                alt.cover_loaded.disconnect(self._on_cover_loaded)
+            except (TypeError, RuntimeError):
+                pass
+            fadenpark.entsorge_faden(alt, wartezeit_ms=50, name="Series-Cover")
+        self._init_cover_loader()
+
     def _cleanup_bg_threads(self):
         """Fertige Hintergrund-Threads aufraeumen, laufende behalten."""
         alive = []
@@ -625,9 +642,7 @@ class SeriesBrowser(QDialog):
     def _on_refresh(self):
         """Aktualisieren: Kategorien und Series neu laden."""
         # Cover-Loader stoppen und Queue leeren
-        if self._cover_loader:
-            self._cover_loader.stop()
-            self._cover_loader.wait(2000)
+        self._cover_loader_ersetzen()
 
         self._stop_bg_threads()
         # Behaltenen Bestand verwerfen, damit Suche und "Zuletzt
@@ -652,10 +667,7 @@ class SeriesBrowser(QDialog):
         self.status_label.setText("Lade Series...")
 
         # Cover-Loader Queue leeren (neue Series werden gleich geladen)
-        if self._cover_loader:
-            self._cover_loader.stop()
-            self._cover_loader.wait(1000)
-            self._cover_loader.start()  # Thread wieder fuer neue Covers bereit
+        self._cover_loader_ersetzen()
 
         self._cleanup_bg_threads()
 
