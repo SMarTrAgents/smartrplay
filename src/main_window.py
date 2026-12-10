@@ -241,7 +241,7 @@ class LoadPlaylistThread(QThread):
         _log = logging.getLogger('SMarTrPlay.LoadPlaylistThread')
         import time as _time
         t0 = _time.time()
-        _log.info(f"=== LoadPlaylistThread START === type={self.provider_type} load_type={self.load_type} url={self.url} user={self.username}")
+        _log.info(f"=== LoadPlaylistThread START === type={self.provider_type} load_type={self.load_type} url={self.url} user={'***' if self.username else '-'}")
         try:
             if self.provider_type == "m3u":
                 _log.info(f"[{_time.time()-t0:.2f}s] M3U: parse_url started")
